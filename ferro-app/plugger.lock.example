@@ -1,0 +1,18 @@
+{
+  "schema_version": 1,
+  "targets": {
+    "macos-arm64": {
+      "sources": [
+        "<FERRO_UI_ROOT>/src/ui/version.ferro",
+        "<FERRO_UI_ROOT>/src/ui/theme.ferro",
+        "<FERRO_UI_ROOT>/src/ui/themes.ferro",
+        "<FERRO_UI_ROOT>/src/ui/nodes.ferro",
+        "<FERRO_UI_ROOT>/src/ui/audit.ferro",
+        "<FERRO_UI_ROOT>/src/ui/extensions.ferro",
+        "<FERRO_UI_ROOT>/src/ui/mvu.ferro",
+        "<FERRO_UI_ROOT>/src/ui/renderers.ferro"
+      ],
+      "link_flags": []
+    }
+  }
+}

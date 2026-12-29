@@ -1,0 +1,399 @@
+// Ferro — Pure-Ferro 11-Screen MVU Engine & SwiftUI IR Bridge for MangoDisk.
+// Zero WebView, zero Node, zero vtables: emits audited @ferro/renderer@1 swiftui-ir over stdio NDJSON.
+namespace ferrodisk;
+
+pub struct AppState {
+    pub screen: str,
+    pub theme_id: str,
+    pub dev_caches_on: bool,
+    pub sys_caches_on: bool,
+    pub logs_on: bool,
+    pub trash_on: bool,
+    pub ai_mutations_on: bool,
+    pub proc_tree_view: bool,
+    pub dup_rule: str,
+    pub large_cat: str,
+    pub scan_active: bool,
+    pub sunburst_active: bool,
+    pub dup_stopped: bool,
+    pub startup_running: bool,
+}
+
+pub fn AppState.initial() -> AppState {
+    AppState {
+        screen: "storage_cleanup",
+        theme_id: "ferro",
+        dev_caches_on: true,
+        sys_caches_on: true,
+        logs_on: true,
+        trash_on: false,
+        ai_mutations_on: false,
+        proc_tree_view: false,
+        dup_rule: "newest",
+        large_cat: "all",
+        scan_active: false,
+        sunburst_active: false,
+        dup_stopped: false,
+        startup_running: true,
+    }
+}
+
+priv fn active_scan_summary(screen: str, scan_active: bool, sunburst_active: bool) -> str {
+    if sunburst_active { return "Analyzing Disk" }
+    if !scan_active { return "Ready" }
+    if screen == "files_large" { return "Scanning Large Files" }
+    if screen == "files_duplicates" { return "Scanning Duplicates" }
+    if screen == "storage_sunburst" { return "Analyzing Disk" }
+    if screen == "system_apps" { return "Indexing Apps" }
+    if screen == "system_startup" { return "Scanning Startup" }
+    if screen == "system_health" { return "Checking Health" }
+    "Scanning Caches"
+}
+
+priv fn pillar_for_screen(screen: str) -> str {
+    if screen == "storage_cleanup" || screen == "storage_sunburst" { return "storage" }
+    if screen == "files_large" || screen == "files_duplicates" { return "files" }
+    if screen == "system_processes" || screen == "system_apps" || screen == "system_startup" || screen == "system_health" { return "system" }
+    if screen == "activity_history" { return "activity" }
+    if screen == "ai_core" { return "ai" }
+    "settings"
+}
+
+priv fn title_for_screen(screen: str) -> str {
+    if screen == "ai_core" { return "FerroDisk · AI Core" }
+    if screen == "storage_cleanup" { return "FerroDisk · Storage Forge" }
+    if screen == "storage_sunburst" { return "FerroDisk · Disk Sunburst" }
+    if screen == "files_large" { return "FerroDisk · File Radar" }
+    if screen == "files_duplicates" { return "FerroDisk · Duplicates Studio" }
+    if screen == "system_processes" { return "FerroDisk · Telemetry Deck" }
+    if screen == "system_apps" { return "FerroDisk · App Vault" }
+    if screen == "system_startup" { return "FerroDisk · Boot Timeline" }
+    if screen == "system_health" { return "FerroDisk · System Health" }
+    if screen == "activity_history" { return "FerroDisk · Audit Timeline" }
+    "FerroDisk · Settings"
+}
+
+@noinline
+priv fn push_custom(mut dst: Vec<UiNode>, kind: str, id: str, slot: str, props: str, txt: str) {
+    let n: UiNode = UiNode.Custom {
+        kind: kind,
+        id: id,
+        slot: slot,
+        props_json: props,
+        fallback_html: "",
+        fallback_text: txt,
+    }
+    ui_push_node(mut dst, mut n)
+}
+
+@noinline
+priv fn push_opt(mut opts: Vec<PickerOption>, value: str, label: str) {
+    opts.push(PickerOption { value: value, label: label })
+}
+
+@noinline
+priv fn push_picker(mut dst: Vec<UiNode>, id: str, label: str, selected: str, action_id: str, segmented: bool, opts: Vec<PickerOption>) {
+    let n: UiNode = UiNode.Picker(UiPicker {
+        id: id,
+        label: label,
+        selected: selected,
+        options: opts,
+        action_id: action_id,
+        disabled: false,
+        segmented: segmented,
+    })
+    ui_push_node(mut dst, mut n)
+}
+
+@noinline
+priv fn push_progress(mut dst: Vec<UiNode>, id: str, label: str, val: u32, max_v: u32, radial: bool, detail: str) {
+    let n: UiNode = UiNode.Progress(UiProgress {
+        id: id,
+        label: label,
+        value: val,
+        max_value: max_v,
+        style: if radial { ProgressStyle.Radial } else { ProgressStyle.Linear },
+        detail: detail,
+    })
+    ui_push_node(mut dst, mut n)
+}
+
+@noinline
+priv fn build_screen_shell(mut st: AppState, mut shell: AppShellTemplate) {
+    shell.title = title_for_screen(st.screen)
+    shell.theme_id = st.theme_id
+    shell.split.sidebar_width = 0u32
+    shell.split.min_center_width = 860u32
+
+    let pillar: str = pillar_for_screen(st.screen)
+    let scan_summary: str = active_scan_summary(st.screen, st.scan_active, st.sunburst_active)
+    let p_props: str = "{\"pillar\":\""
+    p_props.push(pillar)
+    p_props.push("\",\"screen\":\"")
+    p_props.push(st.screen)
+    p_props.push("\",\"theme\":\"")
+    p_props.push(st.theme_id)
+    p_props.push("\",\"active_scan_summary\":\"")
+    p_props.push(scan_summary)
+    p_props.push("\"}")
+    let tb_items: Vec<UiNode> = Vec.new()
+    push_custom(mut tb_items, "ferro_topbar", "topbar", "header", p_props, "FerroDisk")
+    let tb_status: UiNode = UiNode.Badge(UiBadge { label: scan_summary, kind: BadgeKind.Status })
+    ui_push_node(mut tb_items, mut tb_status)
+    shell.toolbars.push(Toolbar { id: "tb_ferro", items: tb_items })
+
+    if st.screen == "storage_cleanup" {
+        let props: str = "{\"dev_caches\":"
+        props.push(if st.dev_caches_on { "true" } else { "false" })
+        props.push(",\"sys_caches\":")
+        props.push(if st.sys_caches_on { "true" } else { "false" })
+        props.push(",\"logs\":")
+        props.push(if st.logs_on { "true" } else { "false" })
+        props.push(",\"trash\":")
+        props.push(if st.trash_on { "true" } else { "false" })
+        props.push(",\"scanning\":")
+        props.push(if st.scan_active { "true" } else { "false" })
+        props.push("}")
+        push_custom(mut shell.split.center, "storage_forge", "screen_storage_cleanup", "center", props, "Storage Forge")
+        push_progress(mut shell.split.center, "pr_storage_ring", "Disk Usage", 68u32, 100u32, true, "Active volume")
+        let cta: UiNode = UiNode.Button(UiButton { id: "btn_scan_reclaim", label: "Scan & Reclaim", tone: ButtonTone.Primary, action_id: "scan_deep", disabled: false })
+        ui_push_node(mut shell.split.center, mut cta)
+    } else if st.screen == "storage_sunburst" {
+        let sb_props: str = "{\"root\":\"~\",\"analyzing\":"
+        sb_props.push(if st.sunburst_active { "true" } else { "false" })
+        sb_props.push("}")
+        push_custom(mut shell.split.center, "disk_sunburst", "screen_storage_sunburst", "center", sb_props, "Disk Sunburst")
+        let sb_btn: UiNode = UiNode.Button(UiButton {
+            id: "btn_sunburst_ctrl",
+            label: if st.sunburst_active { "Stop" } else { "Analyze Disk" },
+            tone: if st.sunburst_active { ButtonTone.Secondary } else { ButtonTone.Primary },
+            action_id: if st.sunburst_active { "sunburst_stop" } else { "sunburst_start" },
+            disabled: false,
+        })
+        ui_push_node(mut shell.split.center, mut sb_btn)
+    } else if st.screen == "files_large" {
+        let props: str = "{\"scanning\":"
+        props.push(if st.scan_active { "true" } else { "false" })
+        props.push(",\"min_mb\":100}")
+        push_custom(mut shell.split.center, "file_radar", "screen_files_large", "center", props, "File Radar")
+        let s_opts: Vec<PickerOption> = Vec.new()
+        push_opt(mut s_opts, "50", ">= 50 MB")
+        push_opt(mut s_opts, "100", ">= 100 MB")
+        push_opt(mut s_opts, "500", ">= 500 MB")
+        push_picker(mut shell.split.center, "pk_large_min", "Minimum Size", "100", "set_min_mb", false, s_opts)
+        let c_opts: Vec<PickerOption> = Vec.new()
+        push_opt(mut c_opts, "all", "All")
+        push_opt(mut c_opts, "video", "Video")
+        push_opt(mut c_opts, "archives", "Archives")
+        push_opt(mut c_opts, "images", "Disk Images")
+        push_opt(mut c_opts, "models", "Models")
+        push_opt(mut c_opts, "packages", "Packages")
+        push_picker(mut shell.split.center, "pk_large_cat", "Category", st.large_cat, "large_cat", true, c_opts)
+        push_progress(mut shell.split.center, "pr_large_scan", "Radar Scan", if st.scan_active { 45u32 } else { 100u32 }, 100u32, false, if st.scan_active { "Scanning Large Files" } else { "Ready" })
+    } else if st.screen == "files_duplicates" {
+        let props: str = "{\"rule\":\""
+        props.push(st.dup_rule)
+        props.push("\",\"stopped\":")
+        props.push(if st.dup_stopped { "true" } else { "false" })
+        props.push("}")
+        push_custom(mut shell.split.center, "duplicates_studio", "screen_files_duplicates", "center", props, "Duplicates Studio")
+        if st.dup_stopped {
+            let stop_banner: UiNode = UiNode.StatusBanner(StatusBanner {
+                tone: BannerTone.Info,
+                message: "Scan stopped — click Scan to resume.",
+            })
+            ui_push_node(mut shell.split.center, mut stop_banner)
+        }
+        let d_opts: Vec<PickerOption> = Vec.new()
+        push_opt(mut d_opts, "newest", "Keep Newest")
+        push_opt(mut d_opts, "oldest", "Keep Oldest")
+        push_opt(mut d_opts, "shortest", "Shortest Path")
+        push_picker(mut shell.split.center, "pk_dup_rule", "Retention Rule", st.dup_rule, "dup_rule", false, d_opts)
+    } else if st.screen == "system_processes" {
+        let props: str = "{\"tree_view\":"
+        props.push(if st.proc_tree_view { "true" } else { "false" })
+        props.push("}")
+        push_custom(mut shell.split.center, "telemetry_deck", "screen_system_processes", "center", props, "Telemetry Deck")
+    } else if st.screen == "system_apps" {
+        push_custom(mut shell.split.center, "app_vault", "screen_system_apps", "center", "{}", "App Vault")
+    } else if st.screen == "system_startup" {
+        let s_props: str = "{\"is_running\":"
+        s_props.push(if st.startup_running { "true" } else { "false" })
+        s_props.push("}")
+        push_custom(mut shell.split.center, "boot_timeline", "screen_system_startup", "center", s_props, "Boot Timeline")
+        let st_badges: Vec<UiBadge> = Vec.new()
+        st_badges.push(UiBadge { label: if st.startup_running { "Running" } else { "Stopped" }, kind: BadgeKind.Status })
+        let st_row: UiNode = UiNode.ListRow(ListRow {
+            id: "startup_status",
+            title: "Login Agents",
+            subtitle: "Active background startup items",
+            badges: st_badges,
+            actions: Vec.new(),
+        })
+        ui_push_node(mut shell.split.center, mut st_row)
+    } else if st.screen == "system_health" {
+        push_custom(mut shell.split.center, "health_matrix", "screen_system_health", "center", "{}", "System Health")
+        push_progress(mut shell.split.center, "pr_health_score", "System Health", 100u32, 100u32, true, "Diagnostics")
+    } else if st.screen == "activity_history" {
+        push_custom(mut shell.split.center, "audit_timeline", "screen_activity_history", "center", "{}", "Audit Timeline")
+    } else if st.screen == "ai_core" {
+        let ai_mode: str = if st.ai_mutations_on { "propose" } else { "readonly" }
+        let props: str = "{\"mutations\":"
+        props.push(if st.ai_mutations_on { "true" } else { "false" })
+        props.push(",\"mode\":\"")
+        props.push(ai_mode)
+        props.push("\"}")
+        push_custom(mut shell.split.center, "ai_command_studio", "screen_ai_core", "center", props, "AI Core")
+        let m_opts: Vec<PickerOption> = Vec.new()
+        push_opt(mut m_opts, "readonly", "Read-only")
+        push_opt(mut m_opts, "propose", "Propose")
+        push_picker(mut shell.split.center, "pk_ai_mode", "Execution Mode", ai_mode, "ai_mode", true, m_opts)
+    } else {
+        let props: str = "{\"theme\":\""
+        props.push(st.theme_id)
+        props.push("\"}")
+        push_custom(mut shell.split.center, "preferences_window", "screen_settings", "center", props, "Settings")
+        let t_opts: Vec<PickerOption> = Vec.new()
+        push_opt(mut t_opts, "ferro", "Ferro")
+        push_opt(mut t_opts, "ferro-light", "Ferro Light")
+        push_opt(mut t_opts, "obsidian", "Obsidian")
+        push_opt(mut t_opts, "paper", "Paper")
+        push_opt(mut t_opts, "helms", "Helms")
+        push_opt(mut t_opts, "high-contrast", "High Contrast")
+        push_picker(mut shell.split.center, "pk_theme", "Active Theme", st.theme_id, "switch_theme", false, t_opts)
+    }
+}
+
+@noinline
+priv fn extract_json_str(json: str, field: str) -> str {
+    let key: str = "\""
+    key.push(field)
+    key.push("\":")
+    let pos: u64 = json.find(key)
+    if pos >= json.len() { return "" }
+    let p: u64 = pos + key.len()
+    let n: u64 = json.len()
+    while p < n && (json.byte(p) == 32u8 || json.byte(p) == 9u8) { p = p + 1u64 }
+    if p >= n || json.byte(p) != 34u8 { return "" }
+    p = p + 1u64
+    let out: str = ""
+    while p < n && json.byte(p) != 34u8 {
+        out.push_byte(json.byte(p))
+        p = p + 1u64
+    }
+    out
+}
+
+@noinline
+priv fn emit_ir_envelope(mut st: AppState) {
+    let tokens: ThemeTokens = audit_dummy_tokens()
+    resolve_theme_into(st.theme_id, mut tokens)
+    let shell: AppShellTemplate = AppShellTemplate {
+        title: "",
+        theme_id: "",
+        toolbars: Vec.new(),
+        split: SplitPane { sidebar_width: 0u32, min_center_width: 860u32, sidebar: Vec.new(), center: Vec.new() },
+        inspector: InspectorPanel { title: "", visible: false, sections: Vec.new() },
+        modal: ModalDialog { id: "", title: "", open: false, body: Vec.new(), actions: Vec.new() },
+        status_bar: Vec.new(),
+    }
+    build_screen_shell(mut st, mut shell)
+    let rep: UiAuditReport = audit_app_shell_mut(mut shell)
+    let ir_raw: str = render_shell_by_name("swiftui-ir", mut shell, mut tokens)
+    let ir_trim: str = ir_raw.trim()
+    let env: str = "{\"kind\":\"render_ir\",\"screen\":\""
+    env.push(st.screen)
+    env.push("\",\"pillar\":\"")
+    env.push(pillar_for_screen(st.screen))
+    env.push("\",\"theme\":\"")
+    env.push(st.theme_id)
+    env.push("\",\"audit_ok\":")
+    env.push(if rep.ok { "true" } else { "false" })
+    env.push(",\"ir\":")
+    env.push(ir_trim)
+    env.push("}\n")
+    std.sys.Stdio.write_out(env)
+}
+
+@noinline
+priv fn handle_cmd(mut st: AppState, line: str) -> bool {
+    let op: str = extract_json_str(line, "op")
+    if op == "close" || op == "quit" { return false }
+    if op == "nav" {
+        let sc: str = extract_json_str(line, "screen")
+        if sc.len() > 0u64 { st.screen = sc }
+    } else if op == "theme" {
+        let th: str = extract_json_str(line, "theme_id")
+        if th.len() > 0u64 { st.theme_id = th }
+    } else if op == "toggle" {
+        let tid: str = extract_json_str(line, "id")
+        if tid == "dev_caches" { st.dev_caches_on = !st.dev_caches_on }
+        else if tid == "sys_caches" { st.sys_caches_on = !st.sys_caches_on }
+        else if tid == "logs" { st.logs_on = !st.logs_on }
+        else if tid == "trash" { st.trash_on = !st.trash_on }
+        else if tid == "ai_mutations" { st.ai_mutations_on = !st.ai_mutations_on }
+        else if tid == "proc_tree_view" { st.proc_tree_view = !st.proc_tree_view }
+        else if tid == "startup_running" { st.startup_running = !st.startup_running }
+    } else if op == "select" {
+        let sid: str = extract_json_str(line, "id")
+        let sval: str = extract_json_str(line, "value")
+        if sid == "pk_dup_rule" && sval.len() > 0u64 { st.dup_rule = sval }
+        else if sid == "pk_large_cat" && sval.len() > 0u64 { st.large_cat = sval }
+        else if sid == "pk_ai_mode" && sval.len() > 0u64 { st.ai_mutations_on = (sval == "propose") }
+        else if sid == "pk_theme" && sval.len() > 0u64 { st.theme_id = sval }
+    } else if op == "action" {
+        let aid: str = extract_json_str(line, "id")
+        if aid == "scan_deep" || aid == "scan_large" { st.scan_active = !st.scan_active }
+        else if aid == "sunburst_start" { st.sunburst_active = true }
+        else if aid == "sunburst_stop" { st.sunburst_active = false }
+        else if aid == "dup_stop" { st.dup_stopped = true; st.scan_active = false }
+        else if aid == "dup_scan" { st.dup_stopped = false; st.scan_active = true }
+        else if aid == "dup_newest" { st.dup_rule = "newest" }
+        else if aid == "dup_oldest" { st.dup_rule = "oldest" }
+        else if aid == "dup_shortest" { st.dup_rule = "shortest" }
+    }
+    emit_ir_envelope(mut st)
+    true
+}
+
+@noinline
+priv fn arg_at(i: u64) -> str { std.sys.Env.raw_arg(i) }
+
+pub fn main() -> u8 {
+    let st: AppState = AppState.initial()
+    let stdio_mode: bool = false
+    let argc: u64 = std.sys.Env.raw_argc()
+    let i: u64 = 1u64
+    while i < argc {
+        let a: str = arg_at(i)
+        if a == "--stdio" {
+            stdio_mode = true
+            i = i + 1u64
+        } else if a == "--screen" && i + 1u64 < argc {
+            st.screen = arg_at(i + 1u64)
+            i = i + 2u64
+        } else if a == "--theme" && i + 1u64 < argc {
+            st.theme_id = arg_at(i + 1u64)
+            i = i + 2u64
+        } else {
+            i = i + 1u64
+        }
+    }
+
+    emit_ir_envelope(mut st)
+
+    if stdio_mode {
+        while true {
+            let line_opt: Option<str> = std.sys.Stdio.read_line()
+            match line_opt {
+                .Some(line) => {
+                    if line.trim().len() > 0u64 {
+                        if !handle_cmd(mut st, line) { break }
+                    }
+                },
+                .None => { break },
+            }
+        }
+    }
+    0u8
+}

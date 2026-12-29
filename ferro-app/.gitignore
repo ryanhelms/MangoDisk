@@ -1,0 +1,8 @@
+.build/
+.swiftpm/
+macos-swiftui/.build/
+macos-swiftui/.swiftpm/
+dist/
+*.app/
+*.zip
+.DS_Store

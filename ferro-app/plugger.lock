@@ -1,0 +1,18 @@
+{
+  "schema_version": 1,
+  "targets": {
+    "macos-arm64": {
+      "sources": [
+        "../../../helms-ai/ferro-ui/src/ui/version.ferro",
+        "../../../helms-ai/ferro-ui/src/ui/theme.ferro",
+        "../../../helms-ai/ferro-ui/src/ui/themes.ferro",
+        "../../../helms-ai/ferro-ui/src/ui/nodes.ferro",
+        "../../../helms-ai/ferro-ui/src/ui/audit.ferro",
+        "../../../helms-ai/ferro-ui/src/ui/extensions.ferro",
+        "../../../helms-ai/ferro-ui/src/ui/mvu.ferro",
+        "../../../helms-ai/ferro-ui/src/ui/renderers.ferro"
+      ],
+      "link_flags": []
+    }
+  }
+}
