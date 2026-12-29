@@ -1,7 +1,40 @@
 import AppKit
 import FerroDiskAcp
+import FerroDiskScanner
 import QuickLook
 import SwiftUI
+
+struct FerroBundledAssetIcon: View {
+    @Environment(\.uiTheme) private var theme
+    let resourceName: String
+    let fallbackSymbol: String
+    var size: CGFloat = 24
+
+    var body: some View {
+        if let url = Bundle.module.url(forResource: resourceName, withExtension: "png"),
+           let image = NSImage(contentsOf: url) {
+            Image(nsImage: image)
+                .resizable()
+                .interpolation(.high)
+                .scaledToFit()
+                .frame(width: size, height: size)
+                .clipShape(RoundedRectangle(cornerRadius: max(4, size * 0.22), style: .continuous))
+        } else {
+            ZStack {
+                RoundedRectangle(cornerRadius: max(4, size * 0.22), style: .continuous)
+                    .fill(theme.elevated)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: max(4, size * 0.22), style: .continuous)
+                            .strokeBorder(theme.panelBorder, lineWidth: 1)
+                    )
+                Image(systemName: fallbackSymbol)
+                    .font(.system(size: size * 0.48, weight: .semibold))
+                    .foregroundStyle(theme.accent)
+            }
+            .frame(width: size, height: size)
+        }
+    }
+}
 
 // MARK: - Shared Pure Scope & Formatting Helpers
 
@@ -108,6 +141,11 @@ struct AiCommandStudioScreen: View {
             VStack(spacing: 12) {
                 // Compact session status & control strip
                 HStack(spacing: 10) {
+                    FerroBundledAssetIcon(
+                        resourceName: "ferro-detective-256",
+                        fallbackSymbol: "sparkle.magnifyingglass",
+                        size: 28
+                    )
                     Circle().fill(sessionDotColor).frame(width: 7, height: 7)
                     Text(activeProviderLabel)
                         .font(theme.displayFont(13, weight: .bold))
@@ -176,11 +214,11 @@ struct AiCommandStudioScreen: View {
                                 permissionCard(req)
                             }
 
-                            if !model.strata.isEmpty && !model.isAiThinking {
+                            if !model.isAiThinking {
                                 HStack(spacing: 8) {
-                                    quickChip("Why is \(model.volume.name) full?")
+                                    quickChip("Investigate what is filling \(model.volume.name)")
                                     quickChip("What processes are busiest?")
-                                    quickChip("Find duplicate files")
+                                    quickChip("Audit worktrees & builds")
                                 }
                             }
                         }
@@ -242,9 +280,10 @@ struct AiCommandStudioScreen: View {
             }
             .frame(maxWidth: .infinity)
 
-            // Live System Context Rail
-            VStack(alignment: .leading, spacing: 12) {
-                Text("LIVE SYSTEM CONTEXT").font(theme.monoFont(11, weight: .medium)).foregroundStyle(theme.textMuted)
+            // Live System Context Rail (scroll-safe on shorter viewports)
+            ScrollView(.vertical, showsIndicators: false) {
+                VStack(alignment: .leading, spacing: 12) {
+                    Text("LIVE SYSTEM CONTEXT").font(theme.monoFont(11, weight: .medium)).foregroundStyle(theme.textMuted)
 
                 SurfacePanel(padding: 14) {
                     VStack(spacing: 8) {
@@ -264,6 +303,83 @@ struct AiCommandStudioScreen: View {
                                 .font(theme.bodyFont(12.5, weight: .semibold)).foregroundStyle(theme.textPrimary)
                             Text(model.aiMutationsOn ? "Every proposal requires your explicit click." : "Destructive requests are auto-declined.")
                                 .font(theme.bodyFont(11)).foregroundStyle(theme.textMuted)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+
+                // High-Impact Detective Findings Card
+                SurfacePanel(padding: 14) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(spacing: 8) {
+                            Text("High-Impact Findings")
+                                .font(theme.bodyFont(12, weight: .semibold))
+                                .foregroundStyle(theme.textSecondary)
+                            Spacer()
+                            Button {
+                                model.scanDevFootprints()
+                            } label: {
+                                Text(model.isScanningDevFootprints ? "Scanning…" : "Rescan")
+                                    .font(theme.monoFont(10.5, weight: .medium))
+                                    .foregroundStyle(model.isScanningDevFootprints ? theme.textMuted : theme.accent)
+                            }
+                            .buttonStyle(.plain)
+                            .allowsHitTesting(!model.isScanningDevFootprints)
+                        }
+
+                        if let report = model.devFootprintReport {
+                            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                                Text(model.formatBytes(report.reclaimableBytes))
+                                    .font(theme.numericFont(22, weight: .bold))
+                                    .foregroundStyle(theme.textPrimary)
+                                Text("reclaimable")
+                                    .font(theme.monoFont(10.5))
+                                    .foregroundStyle(theme.textMuted)
+                            }
+                            Text("\(report.findings.count) found · \(report.protectedCount) protected")
+                                .font(theme.monoFont(10.5))
+                                .foregroundStyle(theme.textMuted)
+
+                            if !report.findings.isEmpty {
+                                Divider().overlay(theme.borderSubtle)
+                                ForEach(report.findings.prefix(3)) { finding in
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        HStack(spacing: 6) {
+                                            Text(finding.label)
+                                                .font(theme.bodyFont(11.5, weight: .medium))
+                                                .foregroundStyle(theme.textPrimary)
+                                                .lineLimit(1)
+                                                .truncationMode(.middle)
+                                            Spacer()
+                                            Text(model.formatBytes(finding.allocatedBytes))
+                                                .font(theme.monoFont(11))
+                                                .foregroundStyle(finding.canProposeCleanup ? theme.textPrimary : theme.textMuted)
+                                        }
+                                        HStack(spacing: 6) {
+                                            Text(finding.category.displayLabel)
+                                                .font(theme.monoFont(10))
+                                                .foregroundStyle(theme.textMuted)
+                                            Text("·")
+                                                .foregroundStyle(theme.textMuted)
+                                            Text(finding.safety.riskLabel)
+                                                .font(theme.monoFont(10))
+                                                .foregroundStyle(finding.canProposeCleanup ? (finding.safety == .cautionRedownloadable ? theme.warning : theme.success) : theme.textSecondary)
+                                        }
+                                    }
+                                }
+                            } else {
+                                Text("No large rebuildable dev footprints detected.")
+                                    .font(theme.bodyFont(11))
+                                    .foregroundStyle(theme.textMuted)
+                            }
+                        } else if model.isScanningDevFootprints {
+                            Text("Scanning worktrees, builds, VMs, and ML caches…")
+                                .font(theme.bodyFont(11.5))
+                                .foregroundStyle(theme.textMuted)
+                        } else {
+                            Text("Detective scan queued on idle.")
+                                .font(theme.bodyFont(11.5))
+                                .foregroundStyle(theme.textMuted)
                         }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -291,7 +407,29 @@ struct AiCommandStudioScreen: View {
                         }
                     }
                 }
-                Spacer()
+                // Embedded Read-Only Detective MCP Server Card
+                SurfacePanel(padding: 12) {
+                    HStack(spacing: 10) {
+                        FerroBundledAssetIcon(
+                            resourceName: "ferro-mcp-256",
+                            fallbackSymbol: "cable.connector",
+                            size: 28
+                        )
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Detective MCP Server")
+                                .font(theme.bodyFont(12, weight: .semibold))
+                                .foregroundStyle(theme.textPrimary)
+                            Text(model.isMcpDetectiveAvailable ? "\(model.mcpDetectiveToolCount) read-only tools ready" : "Embedded in release app")
+                                .font(theme.monoFont(10.5))
+                                .foregroundStyle(model.isMcpDetectiveAvailable ? theme.success : theme.textMuted)
+                        }
+                        Spacer()
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+
+                Spacer(minLength: 0)
+            }
             }
             .frame(width: 290)
         }
@@ -300,6 +438,7 @@ struct AiCommandStudioScreen: View {
             if model.availableAiProviders.filter(\.isAvailable).count <= 1 && !model.isProbingAiProviders {
                 model.probeAiProviders()
             }
+            model.hydrateDetectiveContextIfNeeded()
         }
     }
 

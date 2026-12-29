@@ -1392,6 +1392,7 @@ private enum PreferencesTab: String, CaseIterable, Identifiable {
     case general
     case scanning
     case safety
+    case memory
     case appearance
     case about
 
@@ -1402,6 +1403,7 @@ private enum PreferencesTab: String, CaseIterable, Identifiable {
         case .general: return "General"
         case .scanning: return "Scanning"
         case .safety: return "Safety"
+        case .memory: return "Memory"
         case .appearance: return "Appearance"
         case .about: return "About"
         }
@@ -1412,6 +1414,7 @@ private enum PreferencesTab: String, CaseIterable, Identifiable {
         case .general: return "slider.horizontal.3"
         case .scanning: return "magnifyingglass"
         case .safety: return "lock.shield"
+        case .memory: return "brain"
         case .appearance: return "paintpalette"
         case .about: return "info.circle"
         }
@@ -1567,7 +1570,7 @@ struct PreferencesUtilitySheet: View {
 
             Divider().overlay(theme.panelBorder)
 
-            // Active Tab Content (sized cleanly so all 5 tabs fit with zero vertical scrollbars)
+            // Active Tab Content (sized cleanly so all 6 tabs fit cleanly)
             VStack(alignment: .leading, spacing: 12) {
                 switch activeTab {
                 case .general:
@@ -1576,6 +1579,8 @@ struct PreferencesUtilitySheet: View {
                     scanningTab
                 case .safety:
                     safetyTab
+                case .memory:
+                    memoryTab
                 case .appearance:
                     appearanceTab
                 case .about:
@@ -1586,7 +1591,7 @@ struct PreferencesUtilitySheet: View {
             .padding(.horizontal, 20)
             .padding(.vertical, 16)
         }
-        .frame(width: 660, height: 580)
+        .frame(width: 700, height: 600)
         .background(theme.canvas)
     }
 
@@ -1986,7 +1991,171 @@ struct PreferencesUtilitySheet: View {
         }
     }
 
-    // MARK: Tab 5 — About
+    // MARK: Tab 4 — Memory (Self-Learning On-Device Profile)
+
+    private var memoryTab: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            SurfacePanel(padding: 14) {
+                HStack(spacing: 12) {
+                    FerroBundledAssetIcon(
+                        resourceName: "ferro-memory-256",
+                        fallbackSymbol: "brain",
+                        size: 36
+                    )
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("On-Device Machine Memory")
+                            .font(theme.displayFont(14, weight: .bold))
+                            .foregroundStyle(theme.textPrimary)
+                        Text("Tracks 90-day folder growth, learned Keep preferences, and approved rules locally.")
+                            .font(theme.bodyFont(11.5))
+                            .foregroundStyle(theme.textMuted)
+                    }
+                    Spacer()
+                    SecondaryActionButton(
+                        title: "Reset Learned Profile",
+                        icon: "arrow.counterclockwise",
+                        disabled: model.machineMemory.observedScanCount == 0
+                            && model.machineMemory.preferences.isEmpty
+                            && model.machineMemory.learnedRules.isEmpty
+                    ) {
+                        model.resetMachineMemory()
+                    }
+                }
+            }
+
+            HStack(spacing: 10) {
+                memoryStatTile("Observed Scans", "\(model.machineMemory.observedScanCount)")
+                memoryStatTile("Discovered Roots", "\(model.machineMemory.discoveredDevRoots.count)")
+                memoryStatTile("Growth Hotspots", "\(model.growthHotspots.count)")
+                memoryStatTile("Learned Preferences", "\(model.machineMemory.preferences.count)")
+            }
+
+            ScrollView(.vertical, showsIndicators: false) {
+                VStack(alignment: .leading, spacing: 10) {
+                    SurfacePanel(padding: 12) {
+                        VStack(alignment: .leading, spacing: 7) {
+                            Text("Growth Hotspots")
+                                .font(theme.bodyFont(12, weight: .semibold))
+                                .foregroundStyle(theme.textSecondary)
+                            if model.growthHotspots.isEmpty {
+                                Text("No multi-scan growth spikes recorded yet. Run scans over time to track velocity.")
+                                    .font(theme.bodyFont(11.5))
+                                    .foregroundStyle(theme.textMuted)
+                            } else {
+                                ForEach(model.growthHotspots.prefix(5)) { spot in
+                                    HStack(spacing: 8) {
+                                        Text(spot.label)
+                                            .font(theme.bodyFont(12, weight: .medium))
+                                            .foregroundStyle(theme.textPrimary)
+                                            .lineLimit(1)
+                                            .truncationMode(.middle)
+                                        Spacer()
+                                        Text("+\(model.formatBytes(spot.deltaBytes))")
+                                            .font(theme.monoFont(11, weight: .medium))
+                                            .foregroundStyle(theme.warning)
+                                        Text("(\(model.formatBytes(spot.bytesPerDay))/d)")
+                                            .font(theme.monoFont(10.5))
+                                            .foregroundStyle(theme.textMuted)
+                                    }
+                                }
+                            }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+
+                    SurfacePanel(padding: 12) {
+                        VStack(alignment: .leading, spacing: 7) {
+                            Text("Learned Preferences")
+                                .font(theme.bodyFont(12, weight: .semibold))
+                                .foregroundStyle(theme.textSecondary)
+                            if model.machineMemory.preferences.isEmpty {
+                                Text("Decline a cleanup proposal, toggle off a target, or add an exclusion to teach FERRO what to keep.")
+                                    .font(theme.bodyFont(11.5))
+                                    .foregroundStyle(theme.textMuted)
+                            } else {
+                                ForEach(model.machineMemory.preferences.prefix(8)) { entry in
+                                    HStack(spacing: 8) {
+                                        Text(entry.sentiment.displayLabel)
+                                            .font(theme.monoFont(10.5, weight: .medium))
+                                            .foregroundStyle(entry.sentiment == .keep ? theme.success : theme.accent)
+                                        Text(entry.label)
+                                            .font(theme.bodyFont(12, weight: .medium))
+                                            .foregroundStyle(theme.textPrimary)
+                                            .lineLimit(1)
+                                            .truncationMode(.middle)
+                                        Spacer()
+                                        Text("\(entry.confirmCount)x")
+                                            .font(theme.monoFont(10.5))
+                                            .foregroundStyle(theme.textMuted)
+                                        Button {
+                                            model.removeMemoryPreference(entry.id)
+                                        } label: {
+                                            Image(systemName: "xmark")
+                                                .font(.system(size: 10, weight: .semibold))
+                                                .foregroundStyle(theme.textMuted)
+                                                .padding(4)
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
+                                }
+                            }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+
+                    if !model.machineMemory.learnedRules.isEmpty {
+                        SurfacePanel(padding: 12) {
+                            VStack(alignment: .leading, spacing: 7) {
+                                Text("Graduated Cleanup Rules")
+                                    .font(theme.bodyFont(12, weight: .semibold))
+                                    .foregroundStyle(theme.textSecondary)
+                                ForEach(model.machineMemory.learnedRules.prefix(6)) { rule in
+                                    HStack(spacing: 8) {
+                                        Text(rule.label)
+                                            .font(theme.bodyFont(12, weight: .medium))
+                                            .foregroundStyle(theme.textPrimary)
+                                            .lineLimit(1)
+                                            .truncationMode(.middle)
+                                        Spacer()
+                                        Text(rule.scope)
+                                            .font(theme.monoFont(10.5))
+                                            .foregroundStyle(theme.textMuted)
+                                        Button {
+                                            model.removeLearnedRule(rule.id)
+                                        } label: {
+                                            Image(systemName: "xmark")
+                                                .font(.system(size: 10, weight: .semibold))
+                                                .foregroundStyle(theme.textMuted)
+                                                .padding(4)
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
+                                }
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func memoryStatTile(_ title: String, _ value: String) -> some View {
+        SurfacePanel(padding: 10) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(value)
+                    .font(theme.numericFont(18, weight: .bold))
+                    .foregroundStyle(theme.textPrimary)
+                Text(title)
+                    .font(theme.monoFont(10))
+                    .foregroundStyle(theme.textMuted)
+                    .lineLimit(1)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    // MARK: Tab 6 — About
 
     private var aboutTab: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -2003,7 +2172,7 @@ struct PreferencesUtilitySheet: View {
                             .font(theme.displayFont(18, weight: .bold))
                             .tracking(1.2)
                             .foregroundStyle(theme.textPrimary)
-                        Text("Native macOS · Ferro v0.2.0")
+                        Text("Native macOS · Ferro v0.3.0")
                             .font(theme.monoFont(11))
                             .foregroundStyle(theme.textMuted)
                     }

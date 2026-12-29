@@ -337,6 +337,17 @@ final class FerroAppModel {
     var ssdSmartSummary: String = ""
     var isCheckingHealth: Bool = false
 
+    var devFootprintReport: DevFootprintReport? = nil
+    var isScanningDevFootprints: Bool = false
+    var isMcpDetectiveAvailable: Bool = FerroAppModel.resolveMcpServerBinaryPath() != nil
+    let mcpDetectiveToolCount: Int = 5
+
+    private let memoryStore = MachineMemoryStore()
+    var machineMemory: MachineMemorySnapshot = .empty
+    var growthHotspots: [MemoryGrowthHotspot] = []
+    var learnedContextSummary: String = ""
+    private var keepSuppressedPaths: [String] = []
+
     var history: [OperationRecord] = [] {
         didSet {
             historyDailyTotals = Self.computeDailyTotals(from: history, days: 30)
@@ -403,6 +414,7 @@ final class FerroAppModel {
             || isScanningApps
             || isScanningStartup
             || isCheckingHealth
+            || isScanningDevFootprints
     }
 
     var activeScanSummary: String {
@@ -410,6 +422,7 @@ final class FerroAppModel {
         if isScanningDuplicates { return "Scanning Duplicates" }
         if isAnalyzingSunburst { return "Analyzing Disk" }
         if isScanningStrata || isScanningStrataTargets { return "Scanning Caches" }
+        if isScanningDevFootprints { return "Scanning Dev Footprints" }
         if isScanningApps { return "Indexing Apps" }
         if isCheckingHealth { return "Checking Health" }
         if isScanningStartup { return "Scanning Startup" }
@@ -433,6 +446,7 @@ final class FerroAppModel {
     private var appsFlushTask: Task<Void, Never>?
     private var startupTask: Task<Void, Never>?
     private var healthTask: Task<Void, Never>?
+    private var devFootprintTask: Task<Void, Never>?
     private var historyTask: Task<Void, Never>?
     var lastDryRunTask: Task<Void, Never>?
     var historyPersistenceURLOverride: URL? = nil
@@ -448,6 +462,7 @@ final class FerroAppModel {
     private var pendingApps: [String: InstalledAppRecord] = [:]
     private var largeScanGeneration: Int = 0
     private var duplicateGeneration: Int = 0
+    private var devFootprintGeneration: Int = 0
 
     init() {
         let initialScope = Self.resolveScanScope(defaultScanScope)
@@ -512,7 +527,13 @@ final class FerroAppModel {
     }
 
     func setExcludedPathsText(_ text: String) {
+        let previous = Set(excludedPaths)
         excludedPathsText = text
+        let added = excludedPaths.filter { !previous.contains($0) && $0.hasPrefix("/") }
+        for path in added {
+            let label = URL(fileURLWithPath: path).lastPathComponent
+            recordMemoryDecision(path: path, label: label.isEmpty ? path : label, scope: "exclusion", approved: false, isProtected: false)
+        }
     }
 
     func setDeletionMode(_ mode: String) {
@@ -703,6 +724,7 @@ final class FerroAppModel {
         appsFlushTask?.cancel()
         startupTask?.cancel()
         healthTask?.cancel()
+        devFootprintTask?.cancel()
         historyTask?.cancel()
         lastDryRunTask?.cancel()
         telemetryLoopTask?.cancel()
@@ -726,15 +748,20 @@ final class FerroAppModel {
     // MARK: - Live Actions
 
     private func bootstrapLiveData() {
+        let store = memoryStore
         Task { [weak self] in
             async let volsTask = LiveSystemEngine.shared.listMountedVolumes()
             async let volTask = LiveSystemEngine.shared.readVolumeStats()
             async let histTask = LiveSystemEngine.shared.loadHistory()
-            let (vols, vol, hist) = await (volsTask, volTask, histTask)
+            async let memTask = store.load()
+            let (vols, vol, hist, memSnap) = await (volsTask, volTask, histTask, memTask)
+            let hotspots = await store.computeGrowthHotspots(minDeltaBytes: 100_000_000)
+            let summary = await store.renderDossierSummary()
             guard let self else { return }
             self.mountedVolumes = Self.filterUserFacingVolumes(vols)
             self.volume = vol
             self.history = Self.deduplicateHistory(hist)
+            self.applyMemorySnapshot(memSnap, hotspots: hotspots, summary: summary)
             self.aiMessages = [
                 AiChatMessage(
                     isUser: false,
@@ -772,6 +799,7 @@ final class FerroAppModel {
             if !aiProvidersProbedOnce && !isProbingAiProviders {
                 probeAiProviders()
             }
+            hydrateDetectiveContextIfNeeded()
         default:
             break
         }
@@ -827,6 +855,15 @@ final class FerroAppModel {
         strataTargets[stratumId] = list
         if becameEnabled && !isStrataEnabled(stratumId) {
             toggle(stratumId)
+        } else if !becameEnabled {
+            let target = list[idx]
+            recordMemoryDecision(
+                path: target.path,
+                label: target.label,
+                scope: stratumId,
+                approved: false,
+                isProtected: SafetyGuard.isProtectedPath(target.path)
+            )
         }
     }
 
@@ -899,6 +936,8 @@ final class FerroAppModel {
                 guard model.strataGeneration == generation else { return }
                 model.strataTargets = allTargets
                 model.isScanningStrataTargets = false
+                let observations = allTargets.values.flatMap { $0 }.prefix(40).map { (path: $0.path, label: $0.label, bytes: $0.bytes) }
+                model.recordMemoryObservations(Array(observations), discoveredRoots: [])
             }
         }
     }
@@ -1005,6 +1044,8 @@ final class FerroAppModel {
             self.sunburstSlices = Self.sortFolderSlices(filteredSlices)
             self.sunburstWasStopped = false
             self.isAnalyzingSunburst = false
+            let observations = self.sunburstSlices.prefix(20).map { (path: $0.path, label: $0.name, bytes: $0.bytes) }
+            self.recordMemoryObservations(Array(observations), discoveredRoots: [])
         }
     }
 
@@ -1674,6 +1715,9 @@ final class FerroAppModel {
                 knownBytes: proposal.estimatedBytes
             )
             aiMessages[msgIdx].proposals[propIdx].status = .dryRunComplete
+            for path in safePaths {
+                recordMemoryDecision(path: path, label: proposal.title, scope: proposal.scope, approved: true, isProtected: false)
+            }
             return
         }
 
@@ -1690,6 +1734,9 @@ final class FerroAppModel {
                let pIdx = self.aiMessages[mIdx].proposals.firstIndex(where: { $0.id == proposalId }) {
                 self.aiMessages[mIdx].proposals[pIdx].status = .executed
             }
+            for path in safePaths {
+                self.recordMemoryDecision(path: path, label: targetTitle, scope: targetScope, approved: true, isProtected: false)
+            }
             self.history = Self.deduplicateHistory([receipt] + self.history)
             self.volume = await LiveSystemEngine.shared.readVolumeStats()
             self.showToast("Moved \(receipt.itemCount) item(s) to Trash (\(self.formatBytes(receipt.reclaimedBytes)))")
@@ -1701,7 +1748,11 @@ final class FerroAppModel {
               let propIdx = aiMessages[msgIdx].proposals.firstIndex(where: { $0.id == proposalId }) else {
             return
         }
+        let proposal = aiMessages[msgIdx].proposals[propIdx]
         aiMessages[msgIdx].proposals[propIdx].status = .declined
+        for path in proposal.targetPaths {
+            recordMemoryDecision(path: path, label: proposal.title, scope: proposal.scope, approved: false, isProtected: SafetyGuard.isProtectedPath(path))
+        }
     }
 
     func submitAiPrompt(_ prompt: String, agent: String? = nil) {
@@ -1751,10 +1802,10 @@ final class FerroAppModel {
         let msgId = placeholder.id
         activeAiMessageId = msgId
 
-        let context = buildAiContextSummary()
+        let dossier = buildSystemDossier()
         let allowProposals = aiMutationsOn
         let candidateSummary = buildProposalCandidateSummary()
-        let systemPrompt = context + "\n\n" + AcpProposalParser.proposalSystemInstructions(
+        let systemPrompt = dossier.renderDetectivePrompt(
             allowProposals: allowProposals,
             candidateSummary: candidateSummary
         )
@@ -1795,11 +1846,36 @@ final class FerroAppModel {
         aiSessionState = activeAcpSession != nil ? "Connected" : "Ready"
         if let msgId = activeAiMessageId, let idx = aiMessages.firstIndex(where: { $0.id == msgId }) {
             aiMessages[idx].isStreaming = false
+            if aiMessages[idx].text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                aiMessages[idx].text = "Stopped before reply."
+            }
         }
         activeAiMessageId = nil
         if let session = activeAcpSession {
             Task { await session.cancelRun() }
         }
+    }
+
+    static func resolveMcpServerBinaryPath() -> String? {
+        let fm = FileManager.default
+        var candidates: [String] = []
+        if let resourceURL = Bundle.main.resourceURL {
+            candidates.append(resourceURL.appendingPathComponent("ferrodisk-mcp").path)
+        }
+        if let executableURL = Bundle.main.executableURL {
+            let dir = executableURL.deletingLastPathComponent()
+            candidates.append(dir.appendingPathComponent("ferrodisk-mcp").path)
+        }
+        let cwd = fm.currentDirectoryPath
+        candidates.append("\(cwd)/.build/release/ferrodisk-mcp")
+        candidates.append("\(cwd)/.build/debug/ferrodisk-mcp")
+        candidates.append("\(cwd)/macos-swiftui/.build/release/ferrodisk-mcp")
+        candidates.append("\(cwd)/macos-swiftui/.build/debug/ferrodisk-mcp")
+
+        for path in candidates where fm.isExecutableFile(atPath: path) {
+            return path
+        }
+        return nil
     }
 
     private func ensureActiveAcpSession(for probed: AcpProbedProvider) async throws -> any AcpSessionHandle {
@@ -1822,9 +1898,15 @@ final class FerroAppModel {
             }
         }
 
+        let mcpPath = Self.resolveMcpServerBinaryPath()
+        isMcpDetectiveAvailable = mcpPath != nil
+        let mcpSpecs: [AcpMcpServerSpec] = mcpPath.map {
+            [AcpMcpServerSpec(name: "ferrodisk-detective", command: $0)]
+        } ?? []
+
         let config = AcpSessionConfig(
             cwd: NSHomeDirectory(),
-            mcpServers: [],
+            mcpServers: mcpSpecs,
             handshakeTimeoutSeconds: 20.0,
             permissionTimeoutSeconds: 120.0,
             allowMutations: aiMutationsOn
@@ -1990,21 +2072,267 @@ final class FerroAppModel {
         activeAiMessageId = nil
     }
 
+    func scanDevFootprints(extraRoots: [String] = []) {
+        devFootprintTask?.cancel()
+        devFootprintGeneration &+= 1
+        let gen = devFootprintGeneration
+        isScanningDevFootprints = true
+
+        let options = DevFootprintScanOptions(
+            homeDirectory: NSHomeDirectory(),
+            extraRoots: extraRoots,
+            minBytes: 50_000_000,
+            maxDepth: 5,
+            gitTimeoutSeconds: 2.0,
+            includeWellKnownLocations: true
+        )
+
+        let onProgress: @Sendable (DevFootprintReport) -> Void = { [weak self] partial in
+            Task { @MainActor [weak self] in
+                guard let self, self.devFootprintGeneration == gen else { return }
+                self.devFootprintReport = partial
+            }
+        }
+        devFootprintTask = Task.detached(priority: .utility) { [weak self] in
+            let report = DevFootprintDetective.scan(options: options, onProgress: onProgress)
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                guard let self, self.devFootprintGeneration == gen else { return }
+                self.devFootprintReport = report
+                self.isScanningDevFootprints = false
+                let observations = report.findings.prefix(30).map { (path: $0.path, label: $0.label, bytes: $0.allocatedBytes) }
+                self.recordMemoryObservations(Array(observations), discoveredRoots: report.rootsScanned)
+            }
+        }
+    }
+
+    func hydrateDetectiveContextIfNeeded() {
+        if strata.isEmpty && !isScanningStrata {
+            runStrataScan()
+        }
+        if healthTiles.isEmpty && !isCheckingHealth {
+            runHealthCheck()
+        }
+        if installedApps.isEmpty && !isScanningApps {
+            scanApps()
+        }
+        if launchAgents.isEmpty && !isScanningStartup {
+            scanStartup()
+        }
+        if devFootprintReport == nil && !isScanningDevFootprints {
+            scanDevFootprints()
+        }
+    }
+
+    // MARK: - On-Device Machine Memory
+
+    private func applyMemorySnapshot(
+        _ snap: MachineMemorySnapshot,
+        hotspots: [MemoryGrowthHotspot],
+        summary: String
+    ) {
+        machineMemory = snap
+        growthHotspots = hotspots
+        learnedContextSummary = summary
+        keepSuppressedPaths = snap.preferences
+            .filter { $0.sentiment == .keep }
+            .map(\.path)
+    }
+
+    private func isMemorySuppressed(_ path: String) -> Bool {
+        let std = URL(fileURLWithPath: path).standardizedFileURL.path
+        return keepSuppressedPaths.contains { std == $0 || std.hasPrefix($0 + "/") }
+    }
+
+    func recordMemoryObservations(
+        _ observations: [(path: String, label: String, bytes: Int64)],
+        discoveredRoots: [String]
+    ) {
+        guard !observations.isEmpty || !discoveredRoots.isEmpty else { return }
+        Task { [weak self] in
+            guard let self else { return }
+            let snap = await self.memoryStore.recordObservations(observations, discoveredRoots: discoveredRoots)
+            let hotspots = await self.memoryStore.computeGrowthHotspots(minDeltaBytes: 100_000_000)
+            let summary = await self.memoryStore.renderDossierSummary()
+            self.applyMemorySnapshot(snap, hotspots: hotspots, summary: summary)
+        }
+    }
+
+    func recordMemoryDecision(
+        path: String,
+        label: String,
+        scope: String,
+        approved: Bool,
+        isProtected: Bool
+    ) {
+        Task { [weak self] in
+            guard let self else { return }
+            let snap = await self.memoryStore.recordDecision(
+                path: path,
+                label: label,
+                scope: scope,
+                approved: approved,
+                isProtected: isProtected
+            )
+            let hotspots = await self.memoryStore.computeGrowthHotspots(minDeltaBytes: 100_000_000)
+            let summary = await self.memoryStore.renderDossierSummary()
+            self.applyMemorySnapshot(snap, hotspots: hotspots, summary: summary)
+        }
+    }
+
+    func removeMemoryPreference(_ id: String) {
+        Task { [weak self] in
+            guard let self else { return }
+            let snap = await self.memoryStore.deletePreference(id: id)
+            let hotspots = await self.memoryStore.computeGrowthHotspots(minDeltaBytes: 100_000_000)
+            let summary = await self.memoryStore.renderDossierSummary()
+            self.applyMemorySnapshot(snap, hotspots: hotspots, summary: summary)
+        }
+    }
+
+    func removeLearnedRule(_ id: String) {
+        Task { [weak self] in
+            guard let self else { return }
+            let snap = await self.memoryStore.deleteLearnedRule(id: id)
+            let hotspots = await self.memoryStore.computeGrowthHotspots(minDeltaBytes: 100_000_000)
+            let summary = await self.memoryStore.renderDossierSummary()
+            self.applyMemorySnapshot(snap, hotspots: hotspots, summary: summary)
+        }
+    }
+
+    func resetMachineMemory() {
+        Task { [weak self] in
+            guard let self else { return }
+            let snap = await self.memoryStore.resetAll()
+            self.applyMemorySnapshot(snap, hotspots: [], summary: "")
+            self.showToast("On-device learned profile reset")
+        }
+    }
+
+    func buildSystemDossier(learnedContextSummary overrideSummary: String? = nil) -> FerroSystemDossier {
+        let volInfo = DossierVolumeInfo(
+            name: volume.name,
+            totalBytes: volume.totalBytes,
+            freeBytes: volume.freeBytes
+        )
+        let strataItems = strata.map { item in
+            DossierStratumItem(
+                id: item.id,
+                title: item.title,
+                selectedBytes: selectedReclaimBytes(forStratum: item.id),
+                enabled: isStrataEnabled(item.id)
+            )
+        }
+        let folderSlices = sunburstSlices.prefix(8).map {
+            DossierFolderSlice(name: $0.name, path: $0.path, bytes: $0.bytes)
+        }
+        let topLarge = largeFiles.prefix(8).map {
+            DossierLargeFile(name: $0.name, path: $0.path, bytes: $0.bytes)
+        }
+        let dupSummary = DossierDuplicateSummary(
+            clusterCount: duplicateClusters.count,
+            wastedBytes: totalDuplicateWastedBytes,
+            topClusterName: duplicateClusters.first?.name
+        )
+        let topProcs = processes.prefix(6).map {
+            DossierProcessInfo(pid: $0.id, name: $0.name, cpuPercent: $0.cpu, memMB: $0.memMB)
+        }
+        let telemetryInfo = DossierTelemetryInfo(
+            cpuPercent: cpuPercent,
+            memUsedGB: memUsedGB,
+            memTotalGB: memTotalGB,
+            swapUsedMB: swapUsedMB,
+            diskIoMBs: diskIoMBs,
+            topProcesses: topProcs
+        )
+        let unusedCount = installedApps.filter(\.isUnused90Days).count
+        let topAppsList = installedApps.prefix(5).map { "\($0.name) (\(formatBytes($0.totalBytes)))" }
+        let appsInfo = DossierAppInfo(
+            indexedCount: installedApps.count,
+            unused90DayCount: unusedCount,
+            topApps: topAppsList
+        )
+        let enabledStartup = launchAgents.filter(\.enabled).count
+        let startupLabels = launchAgents.filter(\.enabled).prefix(5).map(\.name)
+        let startupInfo = DossierStartupInfo(
+            totalCount: launchAgents.count,
+            enabledCount: enabledStartup,
+            notableLabels: startupLabels
+        )
+        let healthInfo = DossierHealthInfo(
+            score: healthTiles.isEmpty ? nil : healthScore,
+            localSnapshotCount: localSnapshots.count,
+            ssdSmartSummary: ssdSmartSummary
+        )
+        let devItems = (devFootprintReport?.findings ?? []).map { finding in
+            DossierDevFinding(
+                label: finding.label,
+                path: finding.path,
+                category: finding.category.displayLabel,
+                safety: finding.safety.riskLabel,
+                allocatedBytes: finding.allocatedBytes,
+                staleDays: finding.staleDays,
+                canProposeCleanup: finding.canProposeCleanup,
+                reason: finding.reason
+            )
+        }
+        let recentHist = history.prefix(3).map { "\($0.title) (\(formatBytes($0.reclaimedBytes)))" }.joined(separator: "; ")
+
+        return FerroSystemDossier(
+            volume: volInfo,
+            strata: strataItems,
+            sunburstRoot: sunburstRoot,
+            topFolders: folderSlices,
+            largeFiles: topLarge,
+            duplicates: dupSummary,
+            telemetry: telemetryInfo,
+            apps: appsInfo,
+            startup: startupInfo,
+            health: healthInfo,
+            devFindings: devItems,
+            recentHistorySummary: recentHist,
+            learnedContextSummary: overrideSummary ?? learnedContextSummary
+        )
+    }
+
     private func buildProposalCandidateSummary() -> String {
         var lines: [String] = []
         for s in strata {
             if let targets = strataTargets[s.id] {
-                for t in targets.prefix(4) where !SafetyGuard.isProtectedPath(t.path) && t.bytes > 0 {
+                for t in targets.prefix(4) where !SafetyGuard.isProtectedPath(t.path) && !isMemorySuppressed(t.path) && t.bytes > 0 {
                     lines.append("- \(t.label) | \(t.path) | \(t.bytes) bytes | \(t.riskLabel ?? "Recoverable")")
                 }
             }
         }
-        return lines.isEmpty ? "(No scanned target paths yet)" : lines.joined(separator: "\n")
+        if let devFindings = devFootprintReport?.findings {
+            for f in devFindings where f.canProposeCleanup && !SafetyGuard.isProtectedPath(f.path) && !isMemorySuppressed(f.path) {
+                lines.append("- \(f.label) | \(f.path) | \(f.allocatedBytes) bytes | \(f.safety.riskLabel)")
+            }
+        }
+        return lines.isEmpty ? "(No scanned target paths yet)" : lines.prefix(16).joined(separator: "\n")
     }
 
     private func synthesizeLocalProposals(for query: String) -> [AcpCleanupProposal] {
         guard aiMutationsOn else { return [] }
         let lower = query.lowercased()
+        if lower.contains("worktree") || lower.contains("dev") || lower.contains("build") || lower.contains("docker") || lower.contains("model") || lower.contains("xcode") || lower.contains("filling") || lower.contains("full") {
+            if let findings = devFootprintReport?.findings {
+                let safeDev = findings.filter { $0.canProposeCleanup && !SafetyGuard.isProtectedPath($0.path) && !isMemorySuppressed($0.path) }.prefix(3)
+                if !safeDev.isEmpty {
+                    return safeDev.map { finding in
+                        AcpCleanupProposal(
+                            id: "dev_\(finding.id)",
+                            title: finding.label,
+                            scope: "cleanup",
+                            targetPaths: [finding.path],
+                            estimatedBytes: finding.allocatedBytes,
+                            riskLabel: finding.safety.riskLabel,
+                            reason: "\(finding.reason) \(finding.rebuildHint)"
+                        )
+                    }
+                }
+            }
+        }
         let stratumId: String
         if lower.contains("download") || lower.contains("installer") || lower.contains("trash") {
             stratumId = "trash"
@@ -2014,7 +2342,7 @@ final class FerroAppModel {
             stratumId = "dev_caches"
         }
         guard let targets = strataTargets[stratumId] else { return [] }
-        let candidates = targets.filter { $0.bytes > 0 && !SafetyGuard.isProtectedPath($0.path) }.prefix(3)
+        let candidates = targets.filter { $0.bytes > 0 && !SafetyGuard.isProtectedPath($0.path) && !isMemorySuppressed($0.path) }.prefix(3)
         return candidates.map { item in
             AcpCleanupProposal(
                 id: "local_\(item.id)",
@@ -2053,14 +2381,36 @@ final class FerroAppModel {
                 actionTitle: "Review Cleanup Targets",
                 actionTargetScreen: "storage_cleanup"
             )
+        } else if lower.contains("worktree") || lower.contains("build") || lower.contains("artifact") || lower.contains("docker") || lower.contains("model") || lower.contains("xcode") || lower.contains("filling") {
+            let dossier = buildSystemDossier()
+            let unaccounted = formatBytes(dossier.unaccountedBytes)
+            if let report = devFootprintReport, !report.findings.isEmpty {
+                let topList = report.findings.prefix(3).map { "\($0.label) (\(formatBytes($0.allocatedBytes)), \($0.safety.riskLabel))" }.joined(separator: "; ")
+                return AiChatMessage(
+                    isUser: false,
+                    text: "\(volume.name) has \(formatBytes(volume.usedBytes)) used (\(unaccounted) outside selected caches). Detective found \(report.findings.count) dev footprints (\(formatBytes(report.reclaimableBytes)) reclaimable, \(report.protectedCount) protected): \(topList).",
+                    actionTitle: "Open Storage Forge",
+                    actionTargetScreen: "storage_cleanup"
+                )
+            }
+            return AiChatMessage(
+                isUser: false,
+                text: "\(volume.name) has \(formatBytes(volume.usedBytes)) used (\(unaccounted) outside selected caches). Dev Footprint Detective is scanning worktrees, build outputs, VMs, and ML models.",
+                actionTitle: "Open Disk Sunburst",
+                actionTargetScreen: "storage_sunburst"
+            )
         } else if lower.contains("cache") || lower.contains("free") || lower.contains("clean") || lower.contains("full") {
             let totalReclaim = totalSelectedReclaimBytes
             let fmt = formatBytes(totalReclaim)
             let top = selectedStrataSummary.max { $0.selectedBytes < $1.selectedBytes }
             let topSize = top.map { formatBytes($0.selectedBytes) } ?? "scanning…"
+            let dossier = buildSystemDossier()
+            let devNote = (devFootprintReport?.reclaimableBytes ?? 0) > 0
+                ? " Dev Detective also spotted \(formatBytes(devFootprintReport?.reclaimableBytes ?? 0)) in rebuildable dev footprints."
+                : ""
             return AiChatMessage(
                 isUser: false,
-                text: "\(volume.name) currently has \(formatBytes(volume.freeBytes)) free (\(volume.percentLabel) used). Selected cleanup strata total \(fmt) — largest is \(top?.title ?? "Developer Caches") (\(topSize)).",
+                text: "\(volume.name) currently has \(formatBytes(volume.freeBytes)) free (\(volume.percentLabel) used; \(formatBytes(dossier.unaccountedBytes)) outside selected caches). Selected cleanup strata total \(fmt) — largest is \(top?.title ?? "Developer Caches") (\(topSize)).\(devNote)",
                 actionTitle: "Open Storage Forge",
                 actionTargetScreen: "storage_cleanup"
             )

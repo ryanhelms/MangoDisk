@@ -2,7 +2,20 @@
 
 Native macOS SwiftUI 6 + pure-Ferro MVU rewrite of MangoDisk — zero WebView, zero `Canvas`, zero `.drawingGroup()`, zero `TimelineView`, and 100% token-driven unthemed controls hydrated from `@ferro/theme@1`.
 
-## Highlights (`ferrodisk-v0.2.0`)
+## Highlights (`ferrodisk-v0.3.0`)
+
+- **FERRO AI Disk & System Detective (`DevFootprintDetective` + `FerroSystemDossier`):**
+  - 3-stage progressive streaming audit using Darwin `getattrlistbulk` (`ATTR_FILE_ALLOCSIZE`) across 6 concurrent workers: well-known Containers/VMs/ML/Xcode (`Docker`, `OrbStack`, `Colima`, `UTM`, `Ollama`, `Hugging Face`, `LM Studio`, `DerivedData`, `CoreSimulator`, `DeviceSupport`, `Archives`) appear in **~1 second**, followed by rebuildable project build artifacts (`target/`, `.build/`, `node_modules/`, `.next/`, `dist/`, `.venv/`, `.gradle/`, `Pods/`) and read-only safety-classified Git worktrees (`--no-optional-locks status --porcelain=v1 -b` + `for-each-ref --contains=HEAD`).
+  - Strictly protects dirty, unmerged, and primary-branch Git worktrees plus tracked source code.
+  - Omniscient cross-tab `FerroSystemDossier` injects live telemetry, strata, sunburst, large files, duplicates, apps, startup, health, APFS snapshots, unaccounted disk gap (`usedBytes - knownCachesBytes`), dev footprints, and learned memory context into Detective prompts.
+  - Three bespoke Nano Banana forged-titanium icons bundled in `Sources/FerroDisk/Resources/`: `ferro-detective-256.png`, `ferro-memory-256.png`, and `ferro-mcp-256.png`.
+
+- **Self-Learning On-Device `MachineMemoryStore` + `Settings → Memory`:**
+  - Atomically persists 90-day folder growth observations (capped at 1,200 samples with 5-minute same-path dedup), discovered dev roots, `.keep` / `.preferClean` user decision preferences, and graduated declarative TOML rules (`~/.config/ferrodisk/learned-rules.toml` after 2+ non-protected approvals).
+  - Suppresses `.keep` paths from AI proposals and exposes a 6-tab Settings sheet (`General`, `Scanning`, `Safety`, `Memory`, `Appearance`, `About`) with per-row delete and `Reset Learned Profile`.
+
+- **Embedded Read-Only `ferrodisk-mcp` Local Tool Server:**
+  - Bundled standalone Swift executable (`Contents/Resources/ferrodisk-mcp`, `1.6 MB`) speaking MCP JSON-RPC 2.0 (`2024-11-05`) over stdio NDJSON with **5 strictly read-only tools** (`ferro_get_dossier`, `ferro_drill_directory`, `ferro_scan_dev_footprints`, `ferro_search_large_files`, `ferro_check_apfs_snapshots`), auto-attached to `StdioAcpSession.mcpServers`.
 
 - **Native Swift ACP & Streaming AI Studio (`FerroDiskAcp`):**
   - Full JSON-RPC 2.0 ACP over stdio (`StdioAcpSession`: `initialize`, `session/new` with `mcpServers`, `session/prompt`, `session/update`, `session/request_permission` with 120 s timeout auto-decline, `session/cancel`, process-group reaping).
