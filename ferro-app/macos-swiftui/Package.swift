@@ -9,14 +9,18 @@ let package = Package(
     products: [
         .executable(name: "FerroDisk", targets: ["FerroDisk"]),
         .library(name: "FerroDiskScanner", targets: ["FerroDiskScanner"]),
+        .library(name: "FerroDiskAcp", targets: ["FerroDiskAcp"]),
     ],
     targets: [
         .target(
             name: "FerroDiskScanner"
         ),
+        .target(
+            name: "FerroDiskAcp"
+        ),
         .executableTarget(
             name: "FerroDisk",
-            dependencies: ["FerroDiskScanner"],
+            dependencies: ["FerroDiskScanner", "FerroDiskAcp"],
             resources: [
                 .process("Resources"),
             ]
@@ -24,6 +28,10 @@ let package = Package(
         .testTarget(
             name: "FerroDiskScannerTests",
             dependencies: ["FerroDiskScanner"]
+        ),
+        .testTarget(
+            name: "FerroDiskAcpTests",
+            dependencies: ["FerroDiskAcp", "FerroDiskScanner"]
         ),
     ]
 )

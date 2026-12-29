@@ -1,4 +1,5 @@
 import AppKit
+import FerroDiskAcp
 import QuickLook
 import SwiftUI
 
@@ -49,17 +50,41 @@ struct AiCommandStudioScreen: View {
     @Environment(\.uiTheme) private var theme
     let model: FerroAppModel
     @State private var draftPrompt: String = ""
-
-    private static let agentOptions: [ThemedMenuOption<String>] = [
-        ThemedMenuOption(value: "Claude Code", label: "Claude Code"),
-        ThemedMenuOption(value: "Codex", label: "Codex"),
-        ThemedMenuOption(value: "Antigravity", label: "Antigravity"),
-    ]
+    @State private var expandedThinkingIds: Set<UUID> = []
 
     private static let guardModeOptions: [ThemedMenuOption<Bool>] = [
         ThemedMenuOption(value: false, label: "Read-only"),
         ThemedMenuOption(value: true, label: "Propose"),
     ]
+
+    private var providerOptions: [ThemedMenuOption<String>] {
+        let probed = model.availableAiProviders
+        if probed.isEmpty {
+            return [ThemedMenuOption(value: "local", label: "Local Telemetry", detail: "Built-in")]
+        }
+        return probed.map { entry in
+            let detailText: String
+            if entry.isAvailable {
+                let badge = entry.descriptor.transport.displayBadge
+                if let ver = entry.version, !ver.isEmpty {
+                    detailText = "\(badge) · \(ver)"
+                } else {
+                    detailText = badge
+                }
+            } else {
+                detailText = "Not installed"
+            }
+            return ThemedMenuOption(
+                value: entry.id,
+                label: entry.descriptor.displayName,
+                detail: detailText
+            )
+        }
+    }
+
+    private var activeProviderLabel: String {
+        model.availableAiProviders.first(where: { $0.id == model.selectedAiAgent })?.descriptor.displayName ?? "Local Telemetry"
+    }
 
     private var stagedReclaimBytes: Int64 {
         model.totalSelectedReclaimBytes
@@ -69,68 +94,111 @@ struct AiCommandStudioScreen: View {
         !model.isAiThinking && !draftPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
+    private var sessionDotColor: Color {
+        switch model.aiSessionState {
+        case "Streaming…", "Connecting…": return theme.accent
+        case "Connected": return theme.success
+        case "Offline Fallback": return theme.warning
+        default: return theme.textMuted
+        }
+    }
+
     var body: some View {
         HStack(spacing: 16) {
-            VStack(spacing: 14) {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 12) {
-                        ForEach(model.aiMessages) { msg in
-                            if msg.isUser {
-                                HStack {
-                                    Spacer()
-                                    Text(msg.text)
-                                        .font(theme.bodyFont(13))
-                                        .foregroundStyle(theme.textPrimary)
-                                        .padding(.horizontal, 14)
-                                        .padding(.vertical, 10)
-                                        .background(RoundedRectangle(cornerRadius: theme.radiusMd).fill(theme.elevated))
-                                        .overlay(RoundedRectangle(cornerRadius: theme.radiusMd).strokeBorder(theme.panelBorder, lineWidth: theme.isHighContrast ? 1.5 : 1))
-                                }
-                            } else {
-                                SurfacePanel(padding: 14) {
-                                    VStack(alignment: .leading, spacing: 8) {
-                                        HStack(spacing: 6) {
-                                            Image(systemName: "diamond.fill").font(.system(size: 10)).foregroundStyle(theme.accent)
-                                            Text("Ferro Core").font(theme.displayFont(13, weight: .bold)).foregroundStyle(theme.textPrimary)
-                                        }
-                                        Text(msg.text).font(theme.bodyFont(13)).foregroundStyle(theme.textSecondary)
-                                        if let act = msg.actionTitle, let target = msg.actionTargetScreen {
-                                            SecondaryActionButton(title: act, icon: "arrow.right") {
-                                                model.navigate(target)
-                                            }
-                                        }
-                                    }
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                }
-                            }
-                        }
-
-                        if model.isAiThinking {
-                            SurfacePanel(padding: 14) {
-                                HStack(spacing: 10) {
-                                    ProgressView().controlSize(.small)
-                                    Text("Analyzing live telemetry with \(model.selectedAiAgent)…")
-                                        .font(theme.bodyFont(12.5))
-                                        .foregroundStyle(theme.textSecondary)
-                                    Spacer()
-                                    SecondaryActionButton(title: "Stop", icon: "stop.fill") {
-                                        model.cancelAiPrompt()
-                                    }
-                                }
-                            }
-                        }
-
-                        if !model.strata.isEmpty && !model.isAiThinking {
-                            HStack(spacing: 8) {
-                                quickChip("Why is \(model.volume.name) full?")
-                                quickChip("What processes are busiest?")
-                                quickChip("Find duplicate files")
-                            }
-                        }
+            VStack(spacing: 12) {
+                // Compact session status & control strip
+                HStack(spacing: 10) {
+                    Circle().fill(sessionDotColor).frame(width: 7, height: 7)
+                    Text(activeProviderLabel)
+                        .font(theme.displayFont(13, weight: .bold))
+                        .foregroundStyle(theme.textPrimary)
+                        .lineLimit(1)
+                    Text(model.aiTransportLabel)
+                        .font(theme.monoFont(10.5, weight: .medium))
+                        .foregroundStyle(theme.textSecondary)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(RoundedRectangle(cornerRadius: theme.radiusSm).fill(theme.elevated))
+                        .overlay(RoundedRectangle(cornerRadius: theme.radiusSm).strokeBorder(theme.panelBorder, lineWidth: 1))
+                    Text(model.aiSessionState)
+                        .font(theme.monoFont(11))
+                        .foregroundStyle(theme.textMuted)
+                    Spacer()
+                    if model.isProbingAiProviders {
+                        Text("Probing…")
+                            .font(theme.monoFont(11))
+                            .foregroundStyle(theme.textMuted)
                     }
-                    .padding(4)
+                    SecondaryActionButton(title: "New Session", icon: "plus") {
+                        expandedThinkingIds.removeAll()
+                        model.resetAiSession(clearMessages: true)
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(RoundedRectangle(cornerRadius: theme.radiusMd).fill(theme.surface))
+                .overlay(RoundedRectangle(cornerRadius: theme.radiusMd).strokeBorder(theme.panelBorder, lineWidth: theme.isHighContrast ? 1.5 : 1))
+
+                // Live Execution Plan strip (shown when agent emits a plan)
+                if !model.aiPlanEntries.isEmpty {
+                    SurfacePanel(padding: 12) {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("EXECUTION PLAN")
+                                .font(theme.monoFont(10.5, weight: .medium))
+                                .foregroundStyle(theme.textMuted)
+                            ForEach(model.aiPlanEntries) { entry in
+                                HStack(spacing: 8) {
+                                    Image(systemName: planIcon(for: entry.status))
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(planColor(for: entry.status))
+                                    Text(entry.content)
+                                        .font(theme.bodyFont(12))
+                                        .foregroundStyle(entry.status == .completed ? theme.textMuted : theme.textPrimary)
+                                        .lineLimit(2)
+                                    Spacer()
+                                }
+                            }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    }
                 }
 
+                // Live streaming chat transcript
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 12) {
+                            ForEach(model.aiMessages) { msg in
+                                messageRow(msg)
+                                    .id(msg.id)
+                            }
+
+                            ForEach(model.pendingAiPermissions) { req in
+                                permissionCard(req)
+                            }
+
+                            if !model.strata.isEmpty && !model.isAiThinking {
+                                HStack(spacing: 8) {
+                                    quickChip("Why is \(model.volume.name) full?")
+                                    quickChip("What processes are busiest?")
+                                    quickChip("Find duplicate files")
+                                }
+                            }
+                        }
+                        .padding(4)
+                    }
+                    .onChange(of: model.aiMessages.count) { _, _ in
+                        if let lastId = model.aiMessages.last?.id {
+                            proxy.scrollTo(lastId, anchor: .bottom)
+                        }
+                    }
+                    .onChange(of: model.aiMessages.last?.text.count ?? 0) { _, _ in
+                        if model.isAiThinking, let lastId = model.aiMessages.last?.id {
+                            proxy.scrollTo(lastId, anchor: .bottom)
+                        }
+                    }
+                }
+
+                // Composer
                 SurfacePanel(elevated: true, padding: 12) {
                     VStack(spacing: 10) {
                         TextField("Ask about caches, files, or processes…", text: $draftPrompt)
@@ -141,10 +209,10 @@ struct AiCommandStudioScreen: View {
                         HStack(spacing: 10) {
                             ThemedMenuPicker(
                                 selection: model.selectedAiAgent,
-                                options: Self.agentOptions,
+                                options: providerOptions,
                                 icon: "cpu",
-                                width: 148
-                            ) { model.selectedAiAgent = $0 }
+                                width: 176
+                            ) { model.switchAiProvider($0) }
 
                             HStack(spacing: 6) {
                                 Image(systemName: model.aiMutationsOn ? "exclamationmark.shield" : "lock.fill")
@@ -161,7 +229,13 @@ struct AiCommandStudioScreen: View {
                             }
 
                             Spacer()
-                            PrimaryActionButton(title: "Send", icon: "arrow.up", disabled: !canSend) { submit() }
+                            if model.isAiThinking {
+                                SecondaryActionButton(title: "Stop", icon: "stop.fill") {
+                                    model.cancelAiPrompt()
+                                }
+                            } else {
+                                PrimaryActionButton(title: "Send", icon: "arrow.up", disabled: !canSend) { submit() }
+                            }
                         }
                     }
                 }
@@ -186,9 +260,10 @@ struct AiCommandStudioScreen: View {
                         Image(systemName: model.aiMutationsOn ? "exclamationmark.shield" : "lock.shield.fill")
                             .foregroundStyle(model.aiMutationsOn ? theme.warning : theme.success)
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(model.aiMutationsOn ? "Approval-Gated Mutations" : "Read-Only Guard Active")
+                            Text(model.aiMutationsOn ? "Approval-Gated Proposals" : "Read-Only Guard Active")
                                 .font(theme.bodyFont(12.5, weight: .semibold)).foregroundStyle(theme.textPrimary)
-                            Text("Dry-run verification required before Trash.").font(theme.bodyFont(11)).foregroundStyle(theme.textMuted)
+                            Text(model.aiMutationsOn ? "Every proposal requires your explicit click." : "Destructive requests are auto-declined.")
+                                .font(theme.bodyFont(11)).foregroundStyle(theme.textMuted)
                         }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -221,6 +296,276 @@ struct AiCommandStudioScreen: View {
             .frame(width: 290)
         }
         .padding(18)
+        .onAppear {
+            if model.availableAiProviders.filter(\.isAvailable).count <= 1 && !model.isProbingAiProviders {
+                model.probeAiProviders()
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func messageRow(_ msg: AiChatMessage) -> some View {
+        if msg.isUser {
+            HStack {
+                Spacer()
+                Text(msg.text)
+                    .font(theme.bodyFont(13))
+                    .foregroundStyle(theme.textPrimary)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+                    .background(RoundedRectangle(cornerRadius: theme.radiusMd).fill(theme.elevated))
+                    .overlay(RoundedRectangle(cornerRadius: theme.radiusMd).strokeBorder(theme.panelBorder, lineWidth: theme.isHighContrast ? 1.5 : 1))
+            }
+        } else {
+            SurfacePanel(padding: 14) {
+                VStack(alignment: .leading, spacing: 9) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "diamond.fill").font(.system(size: 10)).foregroundStyle(theme.accent)
+                        Text(msg.providerLabel)
+                            .font(theme.displayFont(13, weight: .bold))
+                            .foregroundStyle(theme.textPrimary)
+                        if msg.isStreaming {
+                            Text("Streaming…")
+                                .font(theme.monoFont(10.5))
+                                .foregroundStyle(theme.accent)
+                        }
+                        Spacer()
+                    }
+
+                    // Collapsible Thinking block
+                    if !msg.thinkingText.isEmpty {
+                        let isExpanded = expandedThinkingIds.contains(msg.id)
+                        VStack(alignment: .leading, spacing: 6) {
+                            Button {
+                                if isExpanded {
+                                    expandedThinkingIds.remove(msg.id)
+                                } else {
+                                    expandedThinkingIds.insert(msg.id)
+                                }
+                            } label: {
+                                HStack(spacing: 6) {
+                                    Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                                        .font(.system(size: 10, weight: .semibold))
+                                        .foregroundStyle(theme.textMuted)
+                                    Text("Reasoning")
+                                        .font(theme.monoFont(11, weight: .medium))
+                                        .foregroundStyle(theme.textSecondary)
+                                }
+                            }
+                            .buttonStyle(.plain)
+
+                            if isExpanded {
+                                Text(msg.thinkingText)
+                                    .font(theme.monoFont(11))
+                                    .foregroundStyle(theme.textMuted)
+                                    .padding(8)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .background(RoundedRectangle(cornerRadius: theme.radiusSm).fill(theme.canvas.opacity(theme.isDark ? 0.45 : 0.6)))
+                            }
+                        }
+                    }
+
+                    // Tool call status rows
+                    if !msg.toolCalls.isEmpty {
+                        VStack(alignment: .leading, spacing: 5) {
+                            ForEach(msg.toolCalls) { call in
+                                HStack(spacing: 8) {
+                                    Image(systemName: call.kind.symbolName)
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(theme.textSecondary)
+                                        .frame(width: 14)
+                                    Text(call.name)
+                                        .font(theme.monoFont(11.5, weight: .medium))
+                                        .foregroundStyle(theme.textPrimary)
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                    Spacer()
+                                    Circle()
+                                        .fill(toolDotColor(for: call.status))
+                                        .frame(width: 6, height: 6)
+                                    Text(toolStatusLabel(for: call.status))
+                                        .font(theme.monoFont(10.5))
+                                        .foregroundStyle(theme.textMuted)
+                                }
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 5)
+                                .background(RoundedRectangle(cornerRadius: theme.radiusSm).fill(theme.elevated))
+                            }
+                        }
+                    }
+
+                    if !msg.text.isEmpty {
+                        Text(msg.text)
+                            .font(theme.bodyFont(13))
+                            .foregroundStyle(theme.textSecondary)
+                            .textSelection(.enabled)
+                    } else if msg.isStreaming {
+                        Text("Waiting for response…")
+                            .font(theme.bodyFont(12.5))
+                            .foregroundStyle(theme.textMuted)
+                    }
+
+                    // Approval-gated executable Cleanup Proposal cards
+                    if !msg.proposals.isEmpty {
+                        VStack(alignment: .leading, spacing: 8) {
+                            ForEach(msg.proposals) { prop in
+                                proposalCard(prop, messageId: msg.id)
+                            }
+                        }
+                    }
+
+                    if !msg.isStreaming, let act = msg.actionTitle, let target = msg.actionTargetScreen {
+                        SecondaryActionButton(title: act, icon: "arrow.right") {
+                            model.navigate(target)
+                        }
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+    }
+
+    private func permissionCard(_ req: AcpPermissionRequest) -> some View {
+        SurfacePanel(elevated: true, padding: 14) {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 8) {
+                    Image(systemName: "hand.raised.fill")
+                        .font(.system(size: 12))
+                        .foregroundStyle(theme.warning)
+                    Text("Approval Required")
+                        .font(theme.displayFont(12.5, weight: .bold))
+                        .foregroundStyle(theme.textPrimary)
+                    Spacer()
+                    Text(req.toolKind.rawValue.capitalized)
+                        .font(theme.monoFont(10.5))
+                        .foregroundStyle(theme.textMuted)
+                }
+                Text(req.title)
+                    .font(theme.bodyFont(12.5))
+                    .foregroundStyle(theme.textSecondary)
+                HStack(spacing: 8) {
+                    ForEach(req.options) { opt in
+                        if opt.kind.isAllow {
+                            PrimaryActionButton(title: opt.label, icon: "checkmark") {
+                                model.resolveAiPermission(requestId: req.requestId, resolution: .selected(optionId: opt.optionId))
+                            }
+                        } else {
+                            SecondaryActionButton(title: opt.label, icon: "xmark") {
+                                model.resolveAiPermission(requestId: req.requestId, resolution: .selected(optionId: opt.optionId))
+                            }
+                        }
+                    }
+                    if req.options.isEmpty {
+                        SecondaryActionButton(title: "Decline", icon: "xmark") {
+                            model.resolveAiPermission(requestId: req.requestId, resolution: .declined)
+                        }
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private func proposalCard(_ prop: AcpCleanupProposal, messageId: UUID) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Image(systemName: "sparkles")
+                    .font(.system(size: 11))
+                    .foregroundStyle(theme.accent)
+                Text(prop.title)
+                    .font(theme.bodyFont(12.5, weight: .semibold))
+                    .foregroundStyle(theme.textPrimary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Text(prop.riskLabel)
+                    .font(theme.monoFont(10.5))
+                    .foregroundStyle(theme.textMuted)
+                Spacer()
+                Text(model.formatBytes(prop.estimatedBytes))
+                    .font(theme.monoFont(12, weight: .medium))
+                    .foregroundStyle(theme.textPrimary)
+            }
+            Text(prop.reason)
+                .font(theme.bodyFont(11.5))
+                .foregroundStyle(theme.textSecondary)
+                .lineLimit(2)
+            if let firstPath = prop.targetPaths.first {
+                Text(prop.targetPaths.count == 1 ? compactDisplayPath(firstPath) : "\(compactDisplayPath(firstPath)) (+\(prop.targetPaths.count - 1) more)")
+                    .font(theme.monoFont(10.5))
+                    .foregroundStyle(theme.textMuted)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+            HStack(spacing: 8) {
+                switch prop.status {
+                case .pending:
+                    PrimaryActionButton(
+                        title: model.isDryRunMode ? "Preview Cleanup" : "Approve & Trash",
+                        icon: model.isDryRunMode ? "eye" : "trash"
+                    ) {
+                        model.approveAiProposal(prop.id, messageId: messageId)
+                    }
+                    SecondaryActionButton(title: "Decline", icon: "xmark") {
+                        model.declineAiProposal(prop.id, messageId: messageId)
+                    }
+                case .executed:
+                    Label("Moved to Trash · Verified", systemImage: "checkmark.circle.fill")
+                        .font(theme.monoFont(11, weight: .medium))
+                        .foregroundStyle(theme.success)
+                case .dryRunComplete:
+                    Label("Dry-Run Logged · No files moved", systemImage: "eye")
+                        .font(theme.monoFont(11, weight: .medium))
+                        .foregroundStyle(theme.warning)
+                case .declined:
+                    Text("Declined")
+                        .font(theme.monoFont(11))
+                        .foregroundStyle(theme.textMuted)
+                case .blocked:
+                    Text("Blocked by protection guard")
+                        .font(theme.monoFont(11))
+                        .foregroundStyle(theme.danger)
+                }
+                Spacer()
+            }
+        }
+        .padding(10)
+        .background(RoundedRectangle(cornerRadius: theme.radiusSm).fill(theme.elevated))
+        .overlay(RoundedRectangle(cornerRadius: theme.radiusSm).strokeBorder(theme.panelBorder, lineWidth: theme.isHighContrast ? 1.5 : 1))
+    }
+
+    private func planIcon(for status: AcpPlanEntryStatus) -> String {
+        switch status {
+        case .completed: return "checkmark"
+        case .inProgress: return "circle.inset.filled"
+        default: return "circle"
+        }
+    }
+
+    private func planColor(for status: AcpPlanEntryStatus) -> Color {
+        switch status {
+        case .completed: return theme.success
+        case .inProgress: return theme.accent
+        default: return theme.textMuted
+        }
+    }
+
+    private func toolDotColor(for status: AcpToolCallStatus) -> Color {
+        switch status {
+        case .completed: return theme.success
+        case .failed: return theme.danger
+        case .inProgress: return theme.accent
+        default: return theme.textMuted
+        }
+    }
+
+    private func toolStatusLabel(for status: AcpToolCallStatus) -> String {
+        switch status {
+        case .completed: return "Done"
+        case .failed: return "Failed"
+        case .inProgress: return "Running"
+        case .pending: return "Queued"
+        case .other: return "Active"
+        }
     }
 
     private func quickChip(_ text: String) -> some View {

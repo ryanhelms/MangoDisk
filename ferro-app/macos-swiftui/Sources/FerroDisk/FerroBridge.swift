@@ -1,5 +1,6 @@
 import AppKit
 import Darwin
+import FerroDiskAcp
 import FerroDiskScanner
 import Foundation
 import Observation
@@ -97,12 +98,47 @@ struct StartupAgentCard: Identifiable, Sendable {
     }
 }
 
+struct AiToolCallRecord: Identifiable, Sendable, Equatable {
+    let id: String
+    var name: String
+    var kind: AcpToolCallKind
+    var status: AcpToolCallStatus
+    var argsSummary: String
+}
+
 struct AiChatMessage: Identifiable, Sendable {
     let id = UUID()
     let isUser: Bool
-    let text: String
+    var text: String
     let actionTitle: String?
     let actionTargetScreen: String?
+    var thinkingText: String
+    var toolCalls: [AiToolCallRecord]
+    var proposals: [AcpCleanupProposal]
+    var isStreaming: Bool
+    var providerLabel: String
+
+    init(
+        isUser: Bool,
+        text: String,
+        actionTitle: String? = nil,
+        actionTargetScreen: String? = nil,
+        thinkingText: String = "",
+        toolCalls: [AiToolCallRecord] = [],
+        proposals: [AcpCleanupProposal] = [],
+        isStreaming: Bool = false,
+        providerLabel: String = "Ferro Core"
+    ) {
+        self.isUser = isUser
+        self.text = text
+        self.actionTitle = actionTitle
+        self.actionTargetScreen = actionTargetScreen
+        self.thinkingText = thinkingText
+        self.toolCalls = toolCalls
+        self.proposals = proposals
+        self.isStreaming = isStreaming
+        self.providerLabel = providerLabel
+    }
 }
 
 struct CleanupTargetItem: Identifiable, Sendable {
@@ -167,6 +203,7 @@ private enum SettingsKey {
     static let excludedPathsText = "ferro.excludedPathsText"
     static let deletionMode = "ferro.deletionMode"
     static let aiUseLocalCli = "ferro.aiUseLocalCli"
+    static let selectedAiAgentId = "ferro.selectedAiAgentId"
 }
 
 // MARK: - Observable App Controller (@MainActor, Swift 6 Strict Concurrency)
@@ -308,7 +345,26 @@ final class FerroAppModel {
     var historyDailyTotals: [Int64] = Array(repeating: 0, count: 30)
     var aiMessages: [AiChatMessage] = []
     var isAiThinking: Bool = false
-    var selectedAiAgent: String = "Claude Code"
+    var selectedAiAgent: String = UserDefaults.standard.string(forKey: SettingsKey.selectedAiAgentId) ?? "claude" {
+        didSet { UserDefaults.standard.set(selectedAiAgent, forKey: SettingsKey.selectedAiAgentId) }
+    }
+    var availableAiProviders: [AcpProbedProvider] = AcpProviderCatalog.defaultProviders().map {
+        AcpProbedProvider(descriptor: $0, isAvailable: $0.transport == .localTelemetry, version: $0.transport == .localTelemetry ? "Built-in" : nil)
+    }
+    var isProbingAiProviders: Bool = false
+    var aiSessionState: String = "Ready"
+    var aiTransportLabel: String = "Stream"
+    var aiPlanEntries: [AcpPlanEntry] = []
+    var pendingAiPermissions: [AcpPermissionRequest] = []
+
+    private var activeAcpSession: (any AcpSessionHandle)?
+    private var activeAcpSessionProviderId: String?
+    private var acpEventConsumerTask: Task<Void, Never>?
+    private var acpFlushTask: Task<Void, Never>?
+    private var activeAiMessageId: UUID?
+    private var pendingTextBuffer: String = ""
+    private var pendingThinkingBuffer: String = ""
+    private var aiProvidersProbedOnce: Bool = false
 
     var sortedFilteredApps: [InstalledAppRecord] {
         filteredApps(matching: "")
@@ -653,6 +709,13 @@ final class FerroAppModel {
         processLoopTask?.cancel()
         toastTask?.cancel()
         aiPromptTask?.cancel()
+        acpFlushTask?.cancel()
+        acpEventConsumerTask?.cancel()
+        if let session = activeAcpSession {
+            activeAcpSession = nil
+            activeAcpSessionProviderId = nil
+            Task.detached { await session.close() }
+        }
         sendCommand(["op": "close"])
         try? stdinPipe?.fileHandleForWriting.close()
         readerTask?.cancel()
@@ -705,6 +768,10 @@ final class FerroAppModel {
             if healthTiles.isEmpty && !isCheckingHealth { runHealthCheck() }
         case "activity_history":
             refreshHistory()
+        case "ai_core":
+            if !aiProvidersProbedOnce && !isProbingAiProviders {
+                probeAiProviders()
+            }
         default:
             break
         }
@@ -1511,45 +1578,209 @@ final class FerroAppModel {
         }
     }
 
+    // MARK: - Native Swift ACP & Streaming AI Studio
+
+    func probeAiProviders() {
+        guard !isProbingAiProviders else { return }
+        isProbingAiProviders = true
+        aiProvidersProbedOnce = true
+        Task { [weak self] in
+            let probed = await AcpProviderCatalog.probeProviders()
+            guard let self else { return }
+            self.availableAiProviders = probed
+            self.isProbingAiProviders = false
+
+            // Keep user selection if available; otherwise choose the best available provider.
+            if let current = probed.first(where: { $0.id == self.selectedAiAgent && $0.isAvailable }) {
+                self.aiTransportLabel = current.descriptor.transport.displayBadge
+            } else if let best = probed.first(where: \.isAvailable) {
+                self.selectedAiAgent = best.id
+                self.aiTransportLabel = best.descriptor.transport.displayBadge
+            }
+        }
+    }
+
+    func switchAiProvider(_ id: String) {
+        let trimmed = id.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed != selectedAiAgent else { return }
+        selectedAiAgent = trimmed
+        if let match = availableAiProviders.first(where: { $0.id == trimmed }) {
+            aiTransportLabel = match.descriptor.transport.displayBadge
+        }
+        resetAiSession(clearMessages: false)
+    }
+
+    func resetAiSession(clearMessages: Bool = true) {
+        aiPromptTask?.cancel()
+        aiPromptTask = nil
+        acpFlushTask?.cancel()
+        acpFlushTask = nil
+        acpEventConsumerTask?.cancel()
+        acpEventConsumerTask = nil
+        pendingTextBuffer = ""
+        pendingThinkingBuffer = ""
+        activeAiMessageId = nil
+        isAiThinking = false
+        aiPlanEntries = []
+        pendingAiPermissions = []
+        aiSessionState = "Ready"
+
+        if let session = activeAcpSession {
+            activeAcpSession = nil
+            activeAcpSessionProviderId = nil
+            Task.detached { await session.close() }
+        }
+
+        if clearMessages {
+            aiMessages = [
+                AiChatMessage(
+                    isUser: false,
+                    text: "New session started on \(volume.name) (\(formatBytes(volume.freeBytes)) free of \(formatBytes(volume.totalBytes))). Ask me to audit caches, find large files, or inspect disk activity.",
+                    actionTitle: "Run Deep Scan",
+                    actionTargetScreen: "storage_cleanup",
+                    providerLabel: "Ferro Core"
+                ),
+            ]
+        }
+    }
+
+    func resolveAiPermission(requestId: UInt64, resolution: AcpPermissionResolution) {
+        pendingAiPermissions.removeAll { $0.requestId == requestId }
+        guard let session = activeAcpSession else { return }
+        Task { await session.resolvePermission(requestId: requestId, resolution: resolution) }
+    }
+
+    func approveAiProposal(_ proposalId: String, messageId: UUID) {
+        guard let msgIdx = aiMessages.firstIndex(where: { $0.id == messageId }),
+              let propIdx = aiMessages[msgIdx].proposals.firstIndex(where: { $0.id == proposalId }) else {
+            return
+        }
+        let proposal = aiMessages[msgIdx].proposals[propIdx]
+        guard proposal.status == .pending else { return }
+
+        // Re-verify every path against SafetyGuard right before execution.
+        let safePaths = proposal.targetPaths.filter { !SafetyGuard.isProtectedPath($0) }
+        guard !safePaths.isEmpty else {
+            aiMessages[msgIdx].proposals[propIdx].status = .blocked
+            showToast("Blocked by SafetyGuard — no removable paths left")
+            return
+        }
+
+        if isDryRunMode {
+            recordDryRunReceipt(
+                paths: safePaths,
+                title: "AI Proposal · \(proposal.title)",
+                scope: proposal.scope,
+                knownBytes: proposal.estimatedBytes
+            )
+            aiMessages[msgIdx].proposals[propIdx].status = .dryRunComplete
+            return
+        }
+
+        let targetTitle = proposal.title
+        let targetScope = proposal.scope
+        Task { [weak self] in
+            let receipt = await LiveSystemEngine.shared.movePathsToTrash(
+                safePaths,
+                title: "AI Proposal · \(targetTitle)",
+                scope: targetScope
+            )
+            guard let self else { return }
+            if let mIdx = self.aiMessages.firstIndex(where: { $0.id == messageId }),
+               let pIdx = self.aiMessages[mIdx].proposals.firstIndex(where: { $0.id == proposalId }) {
+                self.aiMessages[mIdx].proposals[pIdx].status = .executed
+            }
+            self.history = Self.deduplicateHistory([receipt] + self.history)
+            self.volume = await LiveSystemEngine.shared.readVolumeStats()
+            self.showToast("Moved \(receipt.itemCount) item(s) to Trash (\(self.formatBytes(receipt.reclaimedBytes)))")
+        }
+    }
+
+    func declineAiProposal(_ proposalId: String, messageId: UUID) {
+        guard let msgIdx = aiMessages.firstIndex(where: { $0.id == messageId }),
+              let propIdx = aiMessages[msgIdx].proposals.firstIndex(where: { $0.id == proposalId }) else {
+            return
+        }
+        aiMessages[msgIdx].proposals[propIdx].status = .declined
+    }
+
     func submitAiPrompt(_ prompt: String, agent: String? = nil) {
         let q = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty else { return }
-        if let agent, !agent.isEmpty {
-            selectedAiAgent = agent
+        if let agent, !agent.isEmpty, agent != selectedAiAgent {
+            switchAiProvider(agent)
         }
-        let chosenAgent = selectedAiAgent
-        aiMessages.append(AiChatMessage(isUser: true, text: q, actionTitle: nil, actionTargetScreen: nil))
+
+        aiMessages.append(AiChatMessage(isUser: true, text: q))
 
         let fallback = buildLocalTelemetryReply(for: q)
-        guard aiUseLocalCli else {
-            aiMessages.append(fallback)
+        let probedMatch = availableAiProviders.first(where: { $0.id == selectedAiAgent && $0.isAvailable })
+            ?? availableAiProviders.first(where: \.isAvailable)
+
+        guard aiUseLocalCli,
+              let chosen = probedMatch,
+              chosen.descriptor.transport != .localTelemetry else {
+            aiTransportLabel = "Local"
+            aiSessionState = aiUseLocalCli ? "Offline Fallback" : "Local"
+            var reply = fallback
+            if aiMutationsOn {
+                reply.proposals = synthesizeLocalProposals(for: q)
+            }
+            aiMessages.append(reply)
             return
         }
 
         aiPromptTask?.cancel()
+        aiPlanEntries = []
+        pendingAiPermissions = []
+        pendingTextBuffer = ""
+        pendingThinkingBuffer = ""
         isAiThinking = true
+        aiTransportLabel = chosen.descriptor.transport.displayBadge
+        aiSessionState = "Connecting…"
+
+        let placeholder = AiChatMessage(
+            isUser: false,
+            text: "",
+            actionTitle: fallback.actionTitle,
+            actionTargetScreen: fallback.actionTargetScreen,
+            isStreaming: true,
+            providerLabel: chosen.descriptor.displayName
+        )
+        aiMessages.append(placeholder)
+        let msgId = placeholder.id
+        activeAiMessageId = msgId
+
         let context = buildAiContextSummary()
+        let allowProposals = aiMutationsOn
+        let candidateSummary = buildProposalCandidateSummary()
+        let systemPrompt = context + "\n\n" + AcpProposalParser.proposalSystemInstructions(
+            allowProposals: allowProposals,
+            candidateSummary: candidateSummary
+        )
 
         aiPromptTask = Task { [weak self] in
-            let cliResponse = await LiveSystemEngine.shared.runAiCli(
-                agent: chosenAgent,
-                prompt: q,
-                contextSummary: context
-            )
-            guard let self, !Task.isCancelled else { return }
-            self.isAiThinking = false
-            let trimmed = cliResponse.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmed.isEmpty {
-                self.aiMessages.append(
-                    AiChatMessage(
-                        isUser: false,
-                        text: trimmed,
-                        actionTitle: fallback.actionTitle,
-                        actionTargetScreen: fallback.actionTargetScreen
-                    )
-                )
-            } else {
-                self.aiMessages.append(fallback)
+            guard let self else { return }
+            do {
+                let session = try await self.ensureActiveAcpSession(for: chosen)
+                guard !Task.isCancelled else { return }
+                self.aiSessionState = "Streaming…"
+                await session.sendPrompt(q, systemContext: systemPrompt, allowProposals: allowProposals)
+            } catch {
+                guard !Task.isCancelled else { return }
+                self.flushPendingAiDeltas()
+                self.isAiThinking = false
+                self.aiSessionState = "Offline Fallback"
+                if let idx = self.aiMessages.firstIndex(where: { $0.id == msgId }) {
+                    self.aiMessages[idx].isStreaming = false
+                    if self.aiMessages[idx].text.isEmpty {
+                        self.aiMessages[idx].text = fallback.text
+                        self.aiMessages[idx].providerLabel = "Ferro Core (Local Fallback)"
+                        if allowProposals {
+                            self.aiMessages[idx].proposals = self.synthesizeLocalProposals(for: q)
+                        }
+                    }
+                }
             }
         }
     }
@@ -1557,7 +1788,244 @@ final class FerroAppModel {
     func cancelAiPrompt() {
         aiPromptTask?.cancel()
         aiPromptTask = nil
+        acpFlushTask?.cancel()
+        acpFlushTask = nil
+        flushPendingAiDeltas()
         isAiThinking = false
+        aiSessionState = activeAcpSession != nil ? "Connected" : "Ready"
+        if let msgId = activeAiMessageId, let idx = aiMessages.firstIndex(where: { $0.id == msgId }) {
+            aiMessages[idx].isStreaming = false
+        }
+        activeAiMessageId = nil
+        if let session = activeAcpSession {
+            Task { await session.cancelRun() }
+        }
+    }
+
+    private func ensureActiveAcpSession(for probed: AcpProbedProvider) async throws -> any AcpSessionHandle {
+        if let existing = activeAcpSession, activeAcpSessionProviderId == probed.id {
+            return existing
+        }
+        if let old = activeAcpSession {
+            acpEventConsumerTask?.cancel()
+            activeAcpSession = nil
+            activeAcpSessionProviderId = nil
+            await old.close()
+        }
+
+        let session = AcpSessionFactory.makeSession(for: probed)
+        acpEventConsumerTask = Task { [weak self] in
+            for await envelope in session.events {
+                if Task.isCancelled { break }
+                guard let self else { break }
+                self.handleAcpEnvelope(envelope)
+            }
+        }
+
+        let config = AcpSessionConfig(
+            cwd: NSHomeDirectory(),
+            mcpServers: [],
+            handshakeTimeoutSeconds: 20.0,
+            permissionTimeoutSeconds: 120.0,
+            allowMutations: aiMutationsOn
+        )
+        do {
+            try await session.start(config: config)
+            activeAcpSession = session
+            activeAcpSessionProviderId = probed.id
+            aiSessionState = "Connected"
+            return session
+        } catch {
+            acpEventConsumerTask?.cancel()
+            acpEventConsumerTask = nil
+            await session.close()
+            throw error
+        }
+    }
+
+    private func handleAcpEnvelope(_ envelope: AgentUiEventEnvelope) {
+        switch envelope.event {
+        case .sessionReady(_, _, let transportLabel):
+            aiTransportLabel = transportLabel
+            aiSessionState = "Connected"
+
+        case .runStarted:
+            isAiThinking = true
+            aiSessionState = "Streaming…"
+
+        case .thinkingMessageContent(_, let delta):
+            pendingThinkingBuffer += delta
+            scheduleAiDeltaFlush()
+
+        case .textMessageContent(_, let delta):
+            pendingTextBuffer += delta
+            scheduleAiDeltaFlush()
+
+        case .toolCallStart(let id, let name, let kind, let status):
+            guard let msgId = activeAiMessageId, let idx = aiMessages.firstIndex(where: { $0.id == msgId }) else { return }
+            if let existingIdx = aiMessages[idx].toolCalls.firstIndex(where: { $0.id == id }) {
+                aiMessages[idx].toolCalls[existingIdx].status = status
+            } else {
+                aiMessages[idx].toolCalls.append(
+                    AiToolCallRecord(id: id, name: name, kind: kind, status: status, argsSummary: "")
+                )
+            }
+
+        case .toolCallArgs(let id, let summary):
+            guard let msgId = activeAiMessageId, let idx = aiMessages.firstIndex(where: { $0.id == msgId }),
+                  let tIdx = aiMessages[idx].toolCalls.firstIndex(where: { $0.id == id }) else { return }
+            aiMessages[idx].toolCalls[tIdx].argsSummary = summary
+
+        case .toolCallEnd(let id, let status):
+            guard let msgId = activeAiMessageId, let idx = aiMessages.firstIndex(where: { $0.id == msgId }),
+                  let tIdx = aiMessages[idx].toolCalls.firstIndex(where: { $0.id == id }) else { return }
+            aiMessages[idx].toolCalls[tIdx].status = status
+
+        case .planUpdated(let entries):
+            aiPlanEntries = entries
+
+        case .permissionRequested(let request):
+            // Read-only guard automatically declines mutating requests.
+            if !aiMutationsOn && request.toolKind.isMutating {
+                if let session = activeAcpSession {
+                    Task { await session.resolvePermission(requestId: request.requestId, resolution: .declined) }
+                }
+                showToast("Read-only guard declined: \(request.title)")
+            } else {
+                pendingAiPermissions.append(request)
+            }
+
+        case .proposalEmitted(let proposal):
+            guard aiMutationsOn,
+                  let msgId = activeAiMessageId,
+                  let idx = aiMessages.firstIndex(where: { $0.id == msgId }) else { return }
+            if !aiMessages[idx].proposals.contains(where: { $0.id == proposal.id }) {
+                aiMessages[idx].proposals.append(proposal)
+            }
+
+        case .runFinished:
+            flushPendingAiDeltas()
+            finalizeActiveAiMessage(fallbackOnEmpty: true)
+
+        case .runError(_, _, let message):
+            flushPendingAiDeltas()
+            aiSessionState = "Connected"
+            if let msgId = activeAiMessageId, let idx = aiMessages.firstIndex(where: { $0.id == msgId }) {
+                aiMessages[idx].isStreaming = false
+                if aiMessages[idx].text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    let fb = buildLocalTelemetryReply(for: aiMessages.last(where: \.isUser)?.text ?? "")
+                    aiMessages[idx].text = fb.text
+                    if aiMutationsOn {
+                        aiMessages[idx].proposals = synthesizeLocalProposals(for: aiMessages.last(where: \.isUser)?.text ?? "")
+                    }
+                    aiSessionState = "Offline Fallback"
+                } else {
+                    showToast(message)
+                }
+            }
+            isAiThinking = false
+            activeAiMessageId = nil
+
+        case .textMessageStart, .textMessageEnd, .thinkingMessageStart, .thinkingMessageEnd:
+            break
+        }
+    }
+
+    private func scheduleAiDeltaFlush() {
+        guard acpFlushTask == nil else { return }
+        acpFlushTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(30))
+            guard let self else { return }
+            self.flushPendingAiDeltas()
+        }
+    }
+
+    private func flushPendingAiDeltas() {
+        acpFlushTask?.cancel()
+        acpFlushTask = nil
+        guard let msgId = activeAiMessageId,
+              let idx = aiMessages.firstIndex(where: { $0.id == msgId }) else {
+            pendingTextBuffer = ""
+            pendingThinkingBuffer = ""
+            return
+        }
+        if !pendingThinkingBuffer.isEmpty {
+            aiMessages[idx].thinkingText += pendingThinkingBuffer
+            pendingThinkingBuffer = ""
+        }
+        if !pendingTextBuffer.isEmpty {
+            aiMessages[idx].text += pendingTextBuffer
+            pendingTextBuffer = ""
+        }
+    }
+
+    private func finalizeActiveAiMessage(fallbackOnEmpty: Bool) {
+        if let msgId = activeAiMessageId,
+           let idx = aiMessages.firstIndex(where: { $0.id == msgId }) {
+            let extraction = AcpProposalParser.extractProposals(
+                from: aiMessages[idx].text,
+                allowProposals: aiMutationsOn,
+                isProtectedPath: { SafetyGuard.isProtectedPath($0) }
+            )
+            aiMessages[idx].text = extraction.cleanedText
+            if !extraction.proposals.isEmpty {
+                for prop in extraction.proposals where !aiMessages[idx].proposals.contains(where: { $0.id == prop.id }) {
+                    aiMessages[idx].proposals.append(prop)
+                }
+            }
+            aiMessages[idx].isStreaming = false
+            if fallbackOnEmpty && aiMessages[idx].text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                let lastQ = aiMessages.last(where: \.isUser)?.text ?? ""
+                let fb = buildLocalTelemetryReply(for: lastQ)
+                aiMessages[idx].text = fb.text
+                if aiMutationsOn && aiMessages[idx].proposals.isEmpty {
+                    aiMessages[idx].proposals = synthesizeLocalProposals(for: lastQ)
+                }
+                aiSessionState = "Offline Fallback"
+            } else {
+                aiSessionState = activeAcpSession != nil ? "Connected" : "Ready"
+            }
+        }
+        isAiThinking = false
+        activeAiMessageId = nil
+    }
+
+    private func buildProposalCandidateSummary() -> String {
+        var lines: [String] = []
+        for s in strata {
+            if let targets = strataTargets[s.id] {
+                for t in targets.prefix(4) where !SafetyGuard.isProtectedPath(t.path) && t.bytes > 0 {
+                    lines.append("- \(t.label) | \(t.path) | \(t.bytes) bytes | \(t.riskLabel ?? "Recoverable")")
+                }
+            }
+        }
+        return lines.isEmpty ? "(No scanned target paths yet)" : lines.joined(separator: "\n")
+    }
+
+    private func synthesizeLocalProposals(for query: String) -> [AcpCleanupProposal] {
+        guard aiMutationsOn else { return [] }
+        let lower = query.lowercased()
+        let stratumId: String
+        if lower.contains("download") || lower.contains("installer") || lower.contains("trash") {
+            stratumId = "trash"
+        } else if lower.contains("log") {
+            stratumId = "logs"
+        } else {
+            stratumId = "dev_caches"
+        }
+        guard let targets = strataTargets[stratumId] else { return [] }
+        let candidates = targets.filter { $0.bytes > 0 && !SafetyGuard.isProtectedPath($0.path) }.prefix(3)
+        return candidates.map { item in
+            AcpCleanupProposal(
+                id: "local_\(item.id)",
+                title: item.label,
+                scope: stratumId == "trash" ? "downloads" : "cleanup",
+                targetPaths: [item.path],
+                estimatedBytes: item.bytes,
+                riskLabel: item.riskLabel ?? "Recoverable",
+                reason: item.ruleDescription ?? "Candidate from live storage scan."
+            )
+        }
     }
 
     private func buildAiContextSummary() -> String {

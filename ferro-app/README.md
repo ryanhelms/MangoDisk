@@ -2,7 +2,12 @@
 
 Native macOS SwiftUI 6 + pure-Ferro MVU rewrite of MangoDisk — zero WebView, zero `Canvas`, zero `.drawingGroup()`, zero `TimelineView`, and 100% token-driven unthemed controls hydrated from `@ferro/theme@1`.
 
-## Highlights (`ferrodisk-v0.1.0`)
+## Highlights (`ferrodisk-v0.2.0`)
+
+- **Native Swift ACP & Streaming AI Studio (`FerroDiskAcp`):**
+  - Full JSON-RPC 2.0 ACP over stdio (`StdioAcpSession`: `initialize`, `session/new` with `mcpServers`, `session/prompt`, `session/update`, `session/request_permission` with 120 s timeout auto-decline, `session/cancel`, process-group reaping).
+  - Real-time NDJSON streaming for **`claude`** (`stream-json` + multi-turn `--resume`), **`codex`** (`exec --json`), and **`ollama`** (`/api/chat` streaming), plus concurrent provider probing and an offline `Local Telemetry` fallback.
+  - Collapsible **Reasoning** disclosure, live **Tool Call** status rows, **Execution Plan** strip, interactive **Permission** cards, and **`SafetyGuard`-verified Cleanup Proposals** (`Read-only` auto-declines mutations; `Propose` requires explicit click for `Approve & Trash` or `Preview Cleanup` in Dry-Run mode).
 
 - **Ultra-light runtime:** **`0.0%` CPU / `38 MB` footprint** at idle (`6` threads, `0.0` power); **`0.74%` avg CPU / `55 MB` footprint** while streaming live kernel + `libproc` process telemetry across 2,300+ PIDs. Pure-Ferro core (`ferro-mangodisk-core`) runs at **`83 KB` binary / `0.0%` CPU / `1.89 MB` RSS**.
 - **Work-stealing Darwin `getattrlistbulk` scanners:**
